@@ -1463,12 +1463,16 @@ libSystem `ioctl()` stub returned EFAULT for `_IOW`). The join tool derives the 
 GET 21. On the phone: `/usr/local/bin/swlan_join_tkip` (the direct join; the SSID/password are compiled in and
 are not in git), `/usr/local/bin/sweet-wifi-up.sh` (wait, retry the join, restart configd so its Wi-Fi DHCP
 service runs). The stock launchd **does not scan a new plist** in `/System/Library/LaunchDaemons`: its job list is
-the precomputed catalog `/System/Library/xpc/launchd.plist` (plist path -> inlined job dict). A wrapper on the
-**wifid** job was tried first; the wrapper's `exec /usr/sbin/wifid` ran, but its background script was
-sandbox-blocked (no `/var/log`, no join), and the wifid plist was reverted to the original
-(`/var/root/com.apple.wifid.plist.orig`). The working hook is the catalog: a
-`com.bergamota.wifi` job added to `/Library/LaunchDaemons/com.bergamota.wifi.plist` **and** to the catalog
-(the catalog already lists `/Library/LaunchDaemons`); the original catalog is
-`/var/root/launchd.plist.orig`. The job runs `/bin/sh /usr/local/bin/sweet-wifi-up.sh` as root with no sandbox
-profile. **Not fixed:** the IO80211 TKIP capability (the Settings join), PMF/WPA3, and wifid's own view of the
-directly-joined link.
+the precomputed catalog `/System/Library/xpc/launchd.plist` (plist path -> inlined job dict). Two boot hooks were
+tried and did not run the script autonomously:
+* a wrapper on the **wifid** job (`Program` `/bin/sh`, `ProgramArguments` the wrapper): `exec /usr/sbin/wifid` ran,
+  but the background script was sandbox-blocked (no `/var/log`, no join); the wifid plist was reverted to the
+  original (`/var/root/com.apple.wifid.plist.orig`).
+* a `com.bergamota.wifi` job added to `/Library/LaunchDaemons` **and** the catalog: the stock launchd did not spawn
+  the non-Apple job (the `/Library` factory job it does load is Apple-labelled); the job was removed and the
+  catalog restored (`/var/root/launchd.plist.orig`).
+The reliable path for now is to run `/usr/local/bin/sweet-wifi-up.sh` after boot (from the host or the Bergamota
+app over SSH, once the phone is up): it waits, retries the join, then restarts configd so its Wi-Fi DHCP service
+runs. The next automation attempt is a **`com.apple.*`-labelled** job (launchd loads Apple labels; check the
+sandbox) or a host post-boot hook. **Not fixed:** the IO80211 TKIP capability (the Settings join), PMF/WPA3, and
+wifid's own view of the directly-joined link.

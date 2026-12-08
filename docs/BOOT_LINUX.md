@@ -266,3 +266,7 @@ The Bergamota app and its flash queue (`apps/Bergamota/`), and building the on-d
 Xcode. On Linux plain `fastboot` replaces the app, `renegade fetch-tools` supplies the prebuilt tools, `ldid` replaces
 `codesign` (both downloaded and checksum-verified by the build), and loop + `hfsplus-tools` + apfs-fuse replace `hdiutil` and
 the APFS attach. The kernel is the one step that needs a macOS machine - GitHub's runners count.
+
+Small tools can be built on Linux too: clang (`--target=arm64-apple-ios26.0`) + `ld64.lld` + a hand-written `libSystem`
+TBD + the host `ldid` produced the direct Apple80211 client and the network tools used for the 2026-12-08 Wi-Fi work
+(docs/WIFI_IOS26.md section 7); the full SDK tools above still use Xcode.

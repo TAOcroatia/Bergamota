@@ -1410,3 +1410,65 @@ Built; image `shim/out/enxerto-boot-ios26full-boot55-wlan-wpa2-assocdone.img` (k
 
 Earlier the same day (boots 52-53): the 5 GHz network of the same AP (-79 dBm) never acknowledged authentication;
 boot 53 ended in a SpringBoard crash reboot caused by the GPU line (its own note).
+
+## 7. A WPA/WPA2-mixed AP: TKIP group keys (1131), 2026-12-08
+
+The user's AP is a **WPA/WPA2-mixed** router: its beacon RSN element (scan result IE, tag 48) is
+`30 18 01 00 00 0f ac 02 02 00 00 0f ac 04 00 0f ac 02 01 00 00 0f ac 02 00 00` - group **TKIP**, pairwise
+CCMP+TKIP, AKM PSK, RSN capabilities 0 (no PMF). The station (1127) sent a CCMP/CCMP/PSK element (the 22-byte
+`30 14 01 00 00 0f ac 04 ...` of 6.3), so the AP answered **association response status 41** ("not authorized",
+which this router uses for a security mismatch) and 1130 reported the failed join.
+
+**1131** (`1131-sweet-wlan-tkip-group.patch`) makes the station support the AP. `sweet_wpa.c` already parsed the
+TKIP GTK (the KDE is 6+32 bytes; `wpa_install_gtk` wants 32 for TKIP) and derived the same PTK; only
+`beryllium_wlan.c` hardcoded CCMP:
+* the station's group key buffer is 32 bytes (`uint8_t ptk[16], gtk[32]`);
+* the join's RSN guard accepts a CCMP **or TKIP** group (the pairwise list must still contain CCMP; PSK; no MFPR);
+* `sta_wpa_key` accepts a TKIP group key (cipher TKIP, 32 bytes) and copies `key_len`;
+* `sta_install_key` installs the group key with `WMI_CIPHER_TKIP` (2) and 32 bytes; the pairwise stays CCMP/16.
+
+**Boot 56 (2026-12-08, CI run 48072117613, kernel sha256 `ec9cf691...`, image
+`enxerto/out/enxerto-boot-ios26full-wifi-tkip.img`):**
+```
+SWEET 80211: ASSOCIATE len 908: ... rsn ie 22 bytes 30140100000fac020100000fac040100000fac020000 ...
+SWEET WLAN sta: BSS 1 0c:80:63:fe:5f:5a 2462 MHz ... cap 0x431, WPA2-PSK, HT
+SWEET WLAN sta: authentication response status 0
+SWEET WLAN sta: association response status 0 aid 1 cap 0x431 ...
+SWEET WLAN sta: 4-way handshake done (0)
+SWEET WLAN sta: installing the pairwise key (CCMP)
+SWEET WLAN sta: installing the group key (TKIP, index 1)
+SWEET WLAN sta: SEC_IND type 4 group peer 10
+SWEET WLAN sta: CONNECTED to 0c:80:63:fe:5f:5a (aid 1, WPA2-PSK) in 241 ms
+SWEET 80211: link up
+```
+The station then passed real traffic (rx 23.6 MB / tx 1.6 MB in the first minutes, 0 failed). The router bridges
+the Wi-Fi to its LAN: the phone's DHCP lease is 192.168.0.125/24 (default via 192.168.0.1, the router's DNS);
+`example.com` resolves and 1.1.1.1:443 answers. `preferences.plist` already had a Wi-Fi service for en0
+(`8C7D7948-09D8-4CA5-97C6-2DAAD82C219D`, DHCP); configd's IPConfiguration did not run until **configd was
+restarted after the link came up** (the driver's link event alone was not enough in this boot). After the
+restart it DHCPs en0 and unbound sockets work; before it, `connect()` without `bind()` failed EADDRNOTAVAIL
+because iOS source selection did not trust the manually set address.
+
+**Why Settings still cannot join:** the stand-in's `CARD_CAPABILITIES` (type 12) advertises AES-CCM and WPA2
+only (`caps[0]=0x08, caps[1]=0x40`). IO80211 therefore builds a CCMP-group RSN element, which this AP refuses
+with status 41; 1131 never sees a TKIP element from wifid. The direct Apple80211 client (908-byte type-20 set
+with group TKIP, pairwise CCMP, PSK, and the PBKDF2 PMK) joins fine. The proper Settings fix is to add the TKIP
+capability bit to the type-12 bitmap (then check that IO80211 keeps AES pairwise), or to set the AP to
+WPA2-PSK (AES/CCMP) only, which the existing CCMP path already joins.
+
+**Direct join tool and boot automation.** On the Linux host, `clang --target=arm64-apple-ios26.0`, `ld64.lld`
+and a hand-written `libSystem` TBD build arm64 iOS tools (linked against libSystem, ad-hoc signed with the host
+`ldid`); the 40-byte `apple80211req` reaches the stand-in through `syscall(54, fd, SIOCSA80211, &req)` (the
+libSystem `ioctl()` stub returned EFAULT for `_IOW`). The join tool derives the PMK (PBKDF2-HMAC-SHA1) and polls
+GET 21. On the phone: `/usr/local/bin/swlan_join_tkip` (the direct join; the SSID/password are compiled in and
+are not in git), `/usr/local/bin/sweet-wifi-up.sh` (wait, retry the join, restart configd so its Wi-Fi DHCP
+service runs). The stock launchd **does not scan a new plist** in `/System/Library/LaunchDaemons`: its job list is
+the precomputed catalog `/System/Library/xpc/launchd.plist` (plist path -> inlined job dict). A wrapper on the
+**wifid** job was tried first; the wrapper's `exec /usr/sbin/wifid` ran, but its background script was
+sandbox-blocked (no `/var/log`, no join), and the wifid plist was reverted to the original
+(`/var/root/com.apple.wifid.plist.orig`). The working hook is the catalog: a
+`com.bergamota.wifi` job added to `/Library/LaunchDaemons/com.bergamota.wifi.plist` **and** to the catalog
+(the catalog already lists `/Library/LaunchDaemons`); the original catalog is
+`/var/root/launchd.plist.orig`. The job runs `/bin/sh /usr/local/bin/sweet-wifi-up.sh` as root with no sandbox
+profile. **Not fixed:** the IO80211 TKIP capability (the Settings join), PMF/WPA3, and wifid's own view of the
+directly-joined link.

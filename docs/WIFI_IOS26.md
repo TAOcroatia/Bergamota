@@ -1504,9 +1504,16 @@ SWEET 80211: link up
 **End to end, with no manual DHCP step:** `en0` got `192.168.0.125/24` (default via `192.168.0.1`) from the
 configd Wi-Fi service, `example.com` resolved to `104.20.23.154`, TCP to `1.1.1.1:443` connected, and the host
 pinged the phone 3/3. The network is saved: `/private/var/preferences/SystemConfiguration/com.apple.wifi.plist`
-contains "Prizemlje" (written 09:19). Auto-join on a **later boot** is therefore expected but not yet
-reboot-tested; the previous direct-join path did not put wifid in this state, so this is the first time it can
-work.
+contains "Prizemlje" (written 09:19).
+
+**Auto-join (open):** a clean reboot did **not** auto-join. The router had moved "Prizemlje" from the saved
+2.4 GHz BSS (`0c:80:63:fe:5f:5a`, ch 11) to a 5 GHz BSS (`0c:80:63:fe:5f:59`, ch 40); wifid powered the radio
+on and scanned (`set type 10`, 5 results) but sent no ASSOCIATE. Editing `com.apple.wifi.plist`
+(`Enable5GhzAutoJoinScan=True`, `optimizedAutoJoin=False`, removing `BSSID`/`networkKnownBSSListKey`) persisted
+the flags, but wifid **restored the old 2.4 GHz BSSID/known-BSS entry**. A Settings tap on the live BSS updates
+the saved entry (that is how the 2.4 GHz entry was saved); the next test is a tap on the 5 GHz BSS, a clean
+reboot and no tap. If the router keeps switching BSSes, a boot-time join hook (an Apple-labelled launchd job)
+or clearing the saved BSS is needed.
 
 **Root note (why this boot needed a reflash).** The first 1132 boot's userland crashed (`assistantd` SIGSEGV,
 `configd` memorystatus) and the phone was power-cycled. The HFS root is **not journaled** and is mounted

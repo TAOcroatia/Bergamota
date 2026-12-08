@@ -20,7 +20,11 @@ jobs:
           submodules: false
 
       - name: Checkout Chlorophyll submodule
-        run: git submodule update --init gpu/metal
+        run: |
+          git submodule update --init gpu/metal
+          # The upstream Chlorophyll repo is archived/read-only, so local fixes to gpu/metal live as
+          # patches in gpu/metal-patches/ and are applied here before the build.
+          for p in gpu/metal-patches/*.patch; do git -C gpu/metal apply "$GITHUB_WORKSPACE/$p"; done
 
       - name: Deps (brew bison/glslang/pkg-config + python venv)
         run: |

@@ -1,0 +1,53 @@
+diff --git a/air/chl_vk.c b/air/chl_vk.c
+index 36589da..a9f729a 100644
+--- a/air/chl_vk.c
++++ b/air/chl_vk.c
+@@ -884,7 +884,31 @@ chl_buffer_create(struct chl_device *d, size_t size, char *why, size_t why_size)
+ 
+ void *chl_buffer_contents(struct chl_buffer *b) { return b->map; }
+ size_t chl_buffer_length(const struct chl_buffer *b) { return b->size; }
+-uint64_t chl_buffer_gpu_address(const struct chl_buffer *b) { return b->addr; }
++
++/* Diagnostic for the SpringBoard SMMU fault: a CPU pointer used as a GPU address. Logs (once per unique
++ * address, into /private/var/tmp/chl-addr.log) any buffer/texture device address that is not inside the
++ * kernel's GPU address space (0x80000000-0x100000000, docs: client VA). A clean hit means a CPU pointer
++ * leaked into a descriptor; no hit means the fault is a miscompiled offset. */
++static void
++chl_addr_check(const char *what, uint64_t addr)
++{
++   static uint64_t seen[32];
++   static unsigned nseen;
++   if (addr >= 0x80000000ull && addr < 0x100000000ull)
++      return;
++   for (unsigned i = 0; i < nseen; i++)
++      if (seen[i] == addr)
++         return;
++   if (nseen < 32)
++      seen[nseen++] = addr;
++   FILE *f = fopen("/private/var/tmp/chl-addr.log", "a");
++   if (f) {
++      fprintf(f, "%s: GPU address %#llx is NOT in 0x80000000-0x100000000\n", what, (unsigned long long)addr);
++      fclose(f);
++   }
++}
++
++uint64_t chl_buffer_gpu_address(const struct chl_buffer *b) { chl_addr_check("buffer address", b->addr); return b->addr; }
+ 
+ /* ---------------------------------------------------------------------------------------------------------------------
+  * Textures
+@@ -1147,6 +1171,7 @@ chl_texture_from_iosurface(struct chl_device *d, const struct chl_texture_desc *
+       sbo_give_back(pfd, &sb);
+       return NULL;
+    }
++   chl_addr_check("iosurface iova", sb.iova);
+    /* Client memory (another process's pages, CoreUI's icon images among them): the kernel maps it read-only and with no
+     * scratch tail after it, and the GPU's texture and tile fetches read past an image's last row, into the unmapped guard
+     * page after every BO (SMMU faults while SpringBoard drew icons, 2026-10-26). Such a surface is copied instead
+@@ -2141,6 +2166,7 @@ flush_bindings(struct chl_cmdbuf *cb, VkPipelineBindPoint bp, const struct chl_l
+          VkDeviceSize range = b->size - aligned;
+          if (t == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER && range > d->props.limits.maxUniformBufferRange)
+             range = d->props.limits.maxUniformBufferRange;
++         chl_addr_check(stage ? "fragment buffer" : "vertex buffer", b->addr);
+          bi[nw] = (VkDescriptorBufferInfo){ b->vk, aligned, range };
+          w[nw].pBufferInfo = &bi[nw];
+          push[stage * 32 + n] = (uint32_t)(off - aligned);

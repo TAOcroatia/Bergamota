@@ -1,0 +1,67 @@
+--- a/bsd/dev/beryllium_wlan.c
++++ b/bsd/dev/beryllium_wlan.c
+@@ -6172,8 +6172,20 @@
+ 		sweet_wpa_stop(&sta.wpa);
+ 		sta.group_cipher = 0;
+ 		if (sta.rsn && sta.req.rsn_ie_len >= 8) {
+-			sta.group_cipher = ((uint32_t)sta.req.rsn_ie[4] << 24) | ((uint32_t)sta.req.rsn_ie[5] << 16) |
++			uint32_t cg = ((uint32_t)sta.req.rsn_ie[4] << 24) | ((uint32_t)sta.req.rsn_ie[5] << 16) |
+ 			    ((uint32_t)sta.req.rsn_ie[6] << 8) | sta.req.rsn_ie[7];
++			/* A WPA/WPA2-mixed AP may use a TKIP group while IO80211 built the client's element with a
++			 * CCMP group: use the AP's group in the supplicant and in our element; keep the pairwise. */
++			uint32_t ag = cg;
++			if (rsn != NULL && rsn[1] >= 6) {
++				ag = ((uint32_t)rsn[4] << 24) | ((uint32_t)rsn[5] << 16) |
++				    ((uint32_t)rsn[6] << 8) | rsn[7];
++			}
++			if ((ag == SWEET_WPA_CIPHER_CCMP || ag == SWEET_WPA_CIPHER_TKIP) && ag != cg) {
++				memcpy(sta.req.rsn_ie + 4, rsn + 4, 4);
++				cg = ag;
++			}
++			sta.group_cipher = cg;
+ 			sweet_wpa_start(&sta.wpa, &sta_wpa_ops, NULL, sta.req.pmk, sta.bssid, scan_mac, sta.req.rsn_ie,
+ 			    sta.req.rsn_ie_len, rsn, rsn ? (size_t)rsn[1] + 2 : 0, sta.group_cipher);
+ 		}
+@@ -6213,15 +6225,21 @@
+ 	if (sta.req.rsn_ie_len) {
+ 		uint32_t gc = 0;
+ 		uint8_t ie[64];
+-		/* wifid built this element; the station supports CCMP pairwise + PSK, with a CCMP or TKIP group key */
+-		if (sweet_wpa_build_ie(sta.req.rsn_ie, sta.req.rsn_ie_len, ie, sizeof(ie), &gc) == 0 ||
+-		    (gc != SWEET_WPA_CIPHER_CCMP && gc != SWEET_WPA_CIPHER_TKIP)) {
++		/* wifid built this element; the station supports CCMP pairwise + PSK, with a CCMP or TKIP group key.
++		 * Send the station's canonical element (AES pairwise, PSK, the caller's group) so a framework
++		 * element that picked TKIP for the pairwise is still usable. */
++		size_t n = sweet_wpa_build_ie(sta.req.rsn_ie, sta.req.rsn_ie_len, ie, sizeof(ie), &gc);
++		if (n == 0 || (gc != SWEET_WPA_CIPHER_CCMP && gc != SWEET_WPA_CIPHER_TKIP)) {
+ 			sta.state = ST_IDLE;
+ 			sta.result = SWEET_WLAN_JOIN_UNSUPPORTED;
+ 			printf("SWEET WLAN sta: RSN element not CCMP-pairwise/PSK/TKIP-or-CCMP-group: refused\n");
+ 			sweet80211_join_failed(sta.result);
+ 			return;
+ 		}
++		if (n <= sizeof(sta.req.rsn_ie)) {
++			memcpy(sta.req.rsn_ie, ie, n);
++			sta.req.rsn_ie_len = (uint8_t)n;
++		}
+ 	}
+ 	if (!sta_pick_bss()) {
+ 		sta.state = ST_IDLE;
+--- a/bsd/dev/sweet_80211.c
++++ b/bsd/dev/sweet_80211.c
+@@ -529,12 +529,13 @@
+ 	case IOC_CARD_CAPABILITIES: {
+ 		/*
+ 		 * IO80211 1565.3 reads a bare 21-byte bit map (no version word). Joins need AES-CCM (byte 0 bit 3) and
+-		 * WPA2 (byte 1 bit 6); SAE (byte 9 bit 3) stays clear so a WPA2-PSK join carries the PMK, and so do the
++		 * WPA2 (byte 1 bit 6); TKIP (byte 0 bit 1) lets a WPA/WPA2-mixed AP's TKIP group through; SAE (byte 9 bit 3)
++		 * stays clear so a WPA2-PSK join carries the PMK, and so do the
+ 		 * async-join (byte 5 bit 6), MFP (byte 6 bit 4) and OWE (byte 12 bit 0) bits.
+ 		 */
+ 		uint8_t caps[21] = { 0 };
+ 		if (s8.stage == 3) {
+-			caps[0] = 0x08;
++			caps[0] = 0x08 | 0x02;          /* AES-CCM + TKIP */
+ 			caps[1] = 0x40;
+ 		}
+ 		return s8_reply(req, caps, sizeof(caps));

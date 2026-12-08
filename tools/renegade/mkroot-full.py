@@ -373,6 +373,8 @@ def stage_cache(a, root):
     # --stubs: iOS 26 caches keep cross-image stubs in __TEXT_STUBS sub-caches outside every image section, ending
     # in BRAA x16, x17 (first iOS 26 boot: launchd SIGILL there); iOS 18's islands were plain adrp/add/br
     run([sys.executable, '-I', os.path.join(HERE, 'pacstrip_cache.py'), d, '--jobs', str(a.jobs), '--stubs'])
+    # semantic patches for paths that still abort on this port (skips other cache builds); before the FIPS HMAC
+    run([sys.executable, '-I', os.path.join(HERE, 'cache_patches.py'), d, '--patch'])
     run([sys.executable, '-I', os.path.join(HERE, 'fips_rehmac.py'), d, '--patch'])   # corecrypto FIPS POST integrity HMAC
 
 
@@ -751,7 +753,8 @@ def dry_plan(a, img, rootmnt, dmgs, stages):
             print('# for every rewritten Mach-O (pacstrip, then the ad-hoc re-sign keeping identifier, flags, entitlements):')
             b.adhoc_sign('/ROOT/path/to/macho', 'IDENTIFIER', 0x12002, b'<entitlements xml>')
         elif s == 'cache':
-            print('python3 -I pacstrip_cache.py DYLD_DIR; python3 -I fips_rehmac.py DYLD_DIR --patch   # pure Python')
+            print('python3 -I pacstrip_cache.py DYLD_DIR; python3 -I cache_patches.py DYLD_DIR --patch; '
+                  'python3 -I fips_rehmac.py DYLD_DIR --patch   # pure Python')
         elif s in ('tweaks', 'jb'):
             print('# plist/file edits in the mounted root (root_tweaks18.py), jailbreak payload; prebuilt-binary features skip by themselves')
         elif s == 'seal':

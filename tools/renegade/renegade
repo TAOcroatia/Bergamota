@@ -4,6 +4,7 @@
 #   renegade strip [-v] [--sign] IN [OUT]     rewrite one arm64e Mach-O for a CPU without pointer authentication
 #   renegade scan FILE...                     count the PAC instructions, write nothing
 #   renegade cache CACHE_DIR [--scan] ...     the same over the dyld shared cache (main + sub-caches)
+#   renegade cache-patch CACHE_DIR [--patch]  semantic one-instruction cache patches (assert bypasses)
 #   renegade fips CACHE_DIR [--patch]         recompute corecrypto's FIPS HMAC after the cache rewrite
 #   renegade fetch                            download + decrypt the iOS 18.7.8 iPhone11,8 root dmgs
 #   renegade fetch-tools [--tag T] [--zip F]  download berga-tools.zip (prebuilt on-device binaries) from the GitHub release, verify, cache
@@ -24,6 +25,7 @@ case $cmd in
 strip)	py pacstrip.py "$@" ;;
 scan)	py pacstrip.py --scan "$@" ;;
 cache)	py pacstrip_cache.py "$@" ;;
+cache-patch)	py cache_patches.py "$@" ;;
 fips)	py fips_rehmac.py "$@" ;;
 fetch)	exec "$HERE/fetch-root.sh" "$@" ;;
 fetch-tools)	py berga_tools.py "$@" ;;

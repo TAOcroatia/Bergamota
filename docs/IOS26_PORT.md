@@ -134,3 +134,38 @@ they are needed is not tested.
   After boot 27 the arm file is removed and the original backboardd is back on disk (`/usr/libexec/backboardd.orig` kept).
 
 **Next:** drop 1011/1012 if not needed and make `sweettouchnvtrst=1` the default; Wi-Fi (sweet80211, paused); Metal/Chlorophyll.
+
+## 5. backboardd: the `push_surface` assert (2026-12-08)
+
+**Symptom (user):** swiping up from an open app, or down from the top edge for the notification centre, froze the UI for
+about 2 s, showed the spinner and returned to the home screen. Control Center and the app switcher from the home screen
+worked. It reproduced on every boot, before any image change.
+
+**Crash (backboardd `.ips`):** `abort` <- `__assert_rtn` (libsystem_c) <- QuartzCore, where the assert is
+`found != slist->end ()` from `CA::OGL::Context::push_surface` (`ogl-context.cpp:1186`, line `0x4a2` in the assert
+block). The os_log right before it is `context(%u) %s surface %p not found`: a layer's surface was not in the context's
+surface list, and the release build asserts that it must be.
+
+**Patch:** the only branch into the assert block is
+
+```
+0x183f0f218  ldr  x8, [x25]
+0x183f0f21c  cbz  x8, #0x183f0f380     ; assert block; bl __assert_rtn at 0x183f0f39c
+0x183f0f220  ldrh w8, [x21, #0x578]    ; normal path; x8 reloaded before any use
+```
+
+`0x183f0f21c` is `b4 00 0b 28` in QuartzCore's `__TEXT,__text`. It is NOPed, so a missing surface takes the normal path
+with `found == end ()`; the normal path reloads `x8` two instructions later and nothing reads the word loaded at
+`0x183f0f218`, so the value is not used (the fall-through is what an assert-free build does anyway). In the 26.6.2 cache
+(main-cache UUID `0f1ee332-35db-30f3-8f5f-bd4b954138d5`) the address is `dyld_shared_cache_arm64e.01` fileoff
+`0x3e7b21c`; the changed 4 KiB page was re-hashed in the file's CodeDirectory (`pacstrip_cache.fix_signature`).
+
+**Verified on the phone (user):** the cache file was edited over SSH on the booted phone (USB net, `192.168.7.2`); after
+the next boot, app swipe-up and the notification centre no longer crash backboardd. The underlying reason the surface is
+missing from the context is **not** known; this removes the abort, not the state that leads to it.
+
+**In the tree:** `tools/renegade/cache_patches.py` (`renegade cache-patch DIR --patch`, run by the `cache` stage of
+`mkroot-full.py`) keeps the patch as a table entry: cache UUID, image, address, original word, replacement. On the
+recorded build the bytes must match or the tool stops; any other cache build is skipped. Earlier suspicion, for the
+record: the same function's stack-canary check (`b.ne __stack_chk_fail` at `0x183f0f29c`) was NOPed first and the crash
+reproduced unchanged, so it was not the canary.

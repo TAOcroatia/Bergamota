@@ -1,0 +1,76 @@
+--- a/bsd/dev/beryllium_wlan.c
++++ b/bsd/dev/beryllium_wlan.c
+@@ -5658,7 +5658,7 @@
+ 	uint32_t start_status;
+ 	unsigned keys_step;
+ 	bool key_pending[2];            /* pairwise, group */
+-	uint8_t ptk[16], gtk[16];
++	uint8_t ptk[16], gtk[32];
+ 	unsigned gtk_idx;
+ 	int eapol_msdu;                 /* msdu id of the last EAPOL frame sent, -1 = none in flight */
+ 	uint64_t keys_ms;
+@@ -5977,14 +5977,16 @@
+ sta_wpa_key(void *arg __unused, int pairwise, unsigned idx, uint32_t cipher, const uint8_t *key, size_t key_len,
+     const uint8_t rsc[8] __unused)
+ {
+-	if (cipher != SWEET_WPA_CIPHER_CCMP || key_len != 16) {
++	bool ccmp = cipher == SWEET_WPA_CIPHER_CCMP && key_len == 16;
++	bool tkip = cipher == SWEET_WPA_CIPHER_TKIP && key_len == 32;
++	if (!ccmp && !(tkip && !pairwise)) {
+ 		return ENOTSUP;
+ 	}
+ 	if (pairwise) {
+ 		memcpy(sta.ptk, key, 16);
+ 		sta.key_pending[0] = true;
+ 	} else {
+-		memcpy(sta.gtk, key, 16);
++		memcpy(sta.gtk, key, key_len);
+ 		sta.gtk_idx = idx;
+ 		sta.key_pending[1] = true;
+ 	}
+@@ -6014,21 +6016,23 @@
+ static void
+ sta_install_key(bool pairwise)
+ {
+-	uint8_t c[8 + 92 + 4 + 16];
++	uint8_t c[8 + 92 + 4 + 32];
+ 	uint32_t k[23];
++	bool tkip = !pairwise && sta.group_cipher == SWEET_WPA_CIPHER_TKIP;
++	size_t klen = tkip ? 32 : 16;
+ 	memset(k, 0, sizeof(k));
+ 	k[0] = 0;                               /* vdev */
+ 	memcpy(&k[1], sta.bssid, 6);            /* the AP for both keys */
+ 	k[3] = pairwise ? 0 : sta.gtk_idx;
+ 	k[4] = pairwise ? 0 : 1;                /* PAIRWISE / GROUP */
+-	k[5] = 4;                               /* WMI_TLV_CIPHER_AES_CCM */
+-	k[20] = 16;                             /* key_len; RSCs 0 as ath10k */
++	k[5] = tkip ? 2 : 4;                    /* WMI_TLV_CIPHER_TKIP / AES_CCM */
++	k[20] = (uint32_t)klen;                 /* key_len; RSCs 0 as ath10k */
+ 	uint32_t n = scan_cmd(c, 0x5009, 96, k, 92);
+-	scan_tlv(c, &n, 17, pairwise ? sta.ptk : sta.gtk, 16);
++	scan_tlv(c, &n, 17, pairwise ? sta.ptk : sta.gtk, klen);
+ 	sta.sec_ind = false;
+ 	sta_wmi(c, n, pairwise ? "install pairwise key" : "install group key");
+-	printf("SWEET WLAN sta: installing the %s key (CCMP%s)\n", pairwise ? "pairwise" : "group",
+-	    pairwise ? "" : (sta.gtk_idx == 2 ? ", index 2" : ", index 1"));
++	printf("SWEET WLAN sta: installing the %s key (%s%s)\n", pairwise ? "pairwise" : "group",
++	    tkip ? "TKIP" : "CCMP", pairwise ? "" : (sta.gtk_idx == 2 ? ", index 2" : ", index 1"));
+ }
+ 
+ /* ---- state machine ---- */
+@@ -6209,12 +6213,12 @@
+ 	if (sta.req.rsn_ie_len) {
+ 		uint32_t gc = 0;
+ 		uint8_t ie[64];
+-		/* wifid built this element; the station supports CCMP pairwise + PSK, and a CCMP group key */
++		/* wifid built this element; the station supports CCMP pairwise + PSK, with a CCMP or TKIP group key */
+ 		if (sweet_wpa_build_ie(sta.req.rsn_ie, sta.req.rsn_ie_len, ie, sizeof(ie), &gc) == 0 ||
+-		    gc != SWEET_WPA_CIPHER_CCMP) {
++		    (gc != SWEET_WPA_CIPHER_CCMP && gc != SWEET_WPA_CIPHER_TKIP)) {
+ 			sta.state = ST_IDLE;
+ 			sta.result = SWEET_WLAN_JOIN_UNSUPPORTED;
+-			printf("SWEET WLAN sta: RSN element not CCMP/CCMP/PSK: refused\n");
++			printf("SWEET WLAN sta: RSN element not CCMP-pairwise/PSK/TKIP-or-CCMP-group: refused\n");
+ 			sweet80211_join_failed(sta.result);
+ 			return;
+ 		}

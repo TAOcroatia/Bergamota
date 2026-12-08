@@ -1,5 +1,5 @@
 diff --git a/air/chl_vk.c b/air/chl_vk.c
-index 36589da..bbfabef 100644
+index 36589da..127ef71 100644
 --- a/air/chl_vk.c
 +++ b/air/chl_vk.c
 @@ -70,7 +70,7 @@ say(char *why, size_t why_size, const char *fmt, ...)
@@ -52,15 +52,18 @@ index 36589da..bbfabef 100644
  
  /* ---------------------------------------------------------------------------------------------------------------------
   * Textures
-@@ -1095,6 +1120,7 @@ chl_texture_create(struct chl_device *d, const struct chl_texture_desc *desc, ch
+@@ -1095,6 +1120,10 @@ chl_texture_create(struct chl_device *d, const struct chl_texture_desc *desc, ch
        return NULL;
     }
     t->view = make_view(t, view_type(t->type), 0, mips, 0, layers, true);
-+   t->addr = d->vk.vkGetDeviceMemoryOpaqueCaptureAddress(d->dev, t->mem);
++   {
++      VkDeviceMemoryOpaqueCaptureAddressInfo oi = { VK_STRUCTURE_TYPE_DEVICE_MEMORY_OPAQUE_CAPTURE_ADDRESS_INFO, NULL, t->mem };
++      t->addr = d->vk.vkGetDeviceMemoryOpaqueCaptureAddress(d->dev, &oi);
++   }
     transition_new_image(d, t);
     return t;
  }
-@@ -1147,6 +1173,7 @@ chl_texture_from_iosurface(struct chl_device *d, const struct chl_texture_desc *
+@@ -1147,6 +1176,7 @@ chl_texture_from_iosurface(struct chl_device *d, const struct chl_texture_desc *
        sbo_give_back(pfd, &sb);
        return NULL;
     }
@@ -68,7 +71,7 @@ index 36589da..bbfabef 100644
     /* Client memory (another process's pages, CoreUI's icon images among them): the kernel maps it read-only and with no
      * scratch tail after it, and the GPU's texture and tile fetches read past an image's last row, into the unmapped guard
      * page after every BO (SMMU faults while SpringBoard drew icons, 2026-10-26). Such a surface is copied instead
-@@ -1175,6 +1202,7 @@ chl_texture_from_iosurface(struct chl_device *d, const struct chl_texture_desc *
+@@ -1175,6 +1205,7 @@ chl_texture_from_iosurface(struct chl_device *d, const struct chl_texture_desc *
     t->width = w, t->height = h, t->depth = 1, t->levels = 1, t->layers = 1, t->samples = 1;
     t->usage = desc->usage ? desc->usage : (CHL_USAGE_SHADER_READ | CHL_USAGE_RENDER_TARGET);
     t->surface_handle = sb.handle;
@@ -76,7 +79,7 @@ index 36589da..bbfabef 100644
     memcpy(t->swizzle, desc->swizzle, 4);
     VkFormatProperties fp;
     d->vk.vkGetPhysicalDeviceFormatProperties(d->pd, f->vk, &fp);
-@@ -2141,6 +2169,7 @@ flush_bindings(struct chl_cmdbuf *cb, VkPipelineBindPoint bp, const struct chl_l
+@@ -2141,6 +2172,7 @@ flush_bindings(struct chl_cmdbuf *cb, VkPipelineBindPoint bp, const struct chl_l
           VkDeviceSize range = b->size - aligned;
           if (t == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER && range > d->props.limits.maxUniformBufferRange)
              range = d->props.limits.maxUniformBufferRange;
@@ -84,7 +87,7 @@ index 36589da..bbfabef 100644
           bi[nw] = (VkDescriptorBufferInfo){ b->vk, aligned, range };
           w[nw].pBufferInfo = &bi[nw];
           push[stage * 32 + n] = (uint32_t)(off - aligned);
-@@ -2153,8 +2182,10 @@ flush_bindings(struct chl_cmdbuf *cb, VkPipelineBindPoint bp, const struct chl_l
+@@ -2153,8 +2185,10 @@ flush_bindings(struct chl_cmdbuf *cb, VkPipelineBindPoint bp, const struct chl_l
              level = tx && l->level[i] >= tx->levels ? tx->levels - 1 : l->level[i];
           }
           VkImageView v = VK_NULL_HANDLE;

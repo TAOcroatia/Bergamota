@@ -1476,3 +1476,46 @@ app over SSH, once the phone is up): it waits, retries the join, then restarts c
 runs. The next automation attempt is a **`com.apple.*`-labelled** job (launchd loads Apple labels; check the
 sandbox) or a host post-boot hook. **Not fixed:** the IO80211 TKIP capability (the Settings join), PMF/WPA3, and
 wifid's own view of the directly-joined link.
+
+### 7.1 1132: the Settings/IO80211 join works (2026-12-08, boot 57)
+
+**1132** (CI run **48095199744**, kernel sha256 `6d537746...`, image
+`enxerto/out/enxerto-boot-ios26full-wifi-settings.img`) does two things: `CARD_CAPABILITIES` advertises TKIP
+(`caps[0] = 0x0a`) and the station normalizes the framework's RSN element to its canonical one and rewrites the
+group to the AP's group from the beacon. The framework's own element still had **group CCMP**
+(`30140100000fac020100000fac040100000fac020000`, 22 bytes): the capability bit alone does not make IO80211 pick
+TKIP, so the station-side rewrite is what matters.
+
+The user tapped "Prizemlje" in Settings › Wi‑Fi (no direct tool) and the framework's type-20 ASSOCIATE (908 bytes)
+reached the station. The 2.4 GHz BSS `0c:80:63:fe:5f:5a` (2462 MHz) was selected; 1132 rewrote the group to the
+beacon's TKIP:
+
+```
+authentication response status 0
+association response status 0 aid 1 cap 0x431 ...
+4-way handshake done (0)
+installing the pairwise key (CCMP)
+installing the group key (TKIP, index 1)
+keys -> CONNECTED (233 ms into the join)
+CONNECTED to 0c:80:63:fe:5f:5a (aid 1, WPA2-PSK) in 233 ms
+SWEET 80211: link up
+```
+
+**End to end, with no manual DHCP step:** `en0` got `192.168.0.125/24` (default via `192.168.0.1`) from the
+configd Wi-Fi service, `example.com` resolved to `104.20.23.154`, TCP to `1.1.1.1:443` connected, and the host
+pinged the phone 3/3. The network is saved: `/private/var/preferences/SystemConfiguration/com.apple.wifi.plist`
+contains "Prizemlje" (written 09:19). Auto-join on a **later boot** is therefore expected but not yet
+reboot-tested; the previous direct-join path did not put wifid in this state, so this is the first time it can
+work.
+
+**Root note (why this boot needed a reflash).** The first 1132 boot's userland crashed (`assistantd` SIGSEGV,
+`configd` memorystatus) and the phone was power-cycled. The HFS root is **not journaled** and is mounted
+read-write, so the reset corrupted the live volume: the next 1132 boot panicked `mount[2] ... file does not
+start with MH_MAGIC ... 0xA804007A 0x0DB81001`, and the 1131 image then hung in `mount[2]`. The kept image was
+fine (`/sbin/mount` Mach-O, `fsck.hfsplus` clean), so the root was reflashed from
+`research/ios26/ios26-root-full-ssh-stackchk-signed.simg`. That image was still missing the Oct 26
+QuartzCore `push_surface` patch, so the patch was applied to the image before flashing (`cache_patches.py` +
+`simg_putfile.py`, 2 blocks, page hash re-signed, original `.01` kept in `research/ios26/dsc-orig-01.img`).
+This boot had no assistantd/configd crash, and `/usr/local/share/launchd-disable-memory-limits` was created (the
+launchd log showed it probing that path and then "Could not opt into 50 MB Jetsam high watermark"). The
+non-journaled rw root is still the main robustness gap: a forced power-cycle can corrupt it again.

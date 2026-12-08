@@ -67,6 +67,8 @@ Qualcomm ABL (stock, unlocked)
 
 You need a Mac (the Renegade root step also runs on Linux, see 3b), a Poco F1 with an **unlocked bootloader**, and a backup of its partitions (see [`NOTES.md`](NOTES.md)).
 
+**From Linux** the current iOS 26.6.2 flow needs no Mac and no Xcode: [`docs/BOOT_LINUX.md`](docs/BOOT_LINUX.md) is the end-to-end runbook (kernel artifact, iPhone 11 ADT, root image, boot image, flash, first boot, SSH). The steps below are the macOS path and describe the iOS 18 image.
+
 ```sh
 brew install --cask android-platform-tools
 brew install aarch64-elf-gcc dtc blacktop/tap/ipsw

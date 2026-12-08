@@ -60,6 +60,8 @@ Everything that differs between the two hosts lives in `renegade_platform.py` (n
 
 ### Linux
 
+A complete iOS 26.6.2 flash-and-boot runbook for a Linux host is [`docs/BOOT_LINUX.md`](../../docs/BOOT_LINUX.md); this section is the host matrix it builds on.
+
 Run as **root**: the image is mounted with a loop device and `mount(8)`, and apfs-fuse needs to read root-only files. `sudo -E tools/renegade/renegade root` (the research directory then holds root-owned files: `sudo chown -R "$USER" research` afterwards). `renegade update --check` reads the image with `hfsx.py` and needs no root. The kernel needs the `hfsplus` module (`modprobe hfsplus`; a container shares the host kernel).
 
 ```sh
@@ -77,7 +79,7 @@ git clone --recursive https://github.com/sgan81/apfs-fuse && cmake -S apfs-fuse 
 
 Signing differences to know about: `ldid` writes a CodeDirectory version 2.4 (codesign: 2.5 with the exec-segment fields), adds a default requirements blob and no "Runtime Version". On a sample (thin arm64 and arm64e) the identifier, the CS flags (adhoc, hard, library-validation, runtime), the hash type (sha256 only) and the entitlements are identical to codesign's, and `codesign -v` accepts the result.
 
-**Not verified on a real Linux host or on the device** (there was no Linux machine): the `mkfs.hfsplus`, `mount -t hfsplus`, `fsck.hfsplus` and `apfs-fuse` command lines, `hfsroot_owners.py`/`hfs_trim.py` on an hfsprogs-formatted volume, `apfs-fuse` on the real IPSW dmgs (volume index, sealed-snapshot volumes), and whether the iOS kernel accepts a volume that the Linux hfsplus driver wrote.
+**Verified on Linux:** this backend built the iOS 26.6.2 root that runs on the phone (Fedora 45, 2026-12-07): the `mkfs.hfsplus`, `mount -t hfsplus` and `fsck.hfsplus` command lines, `apfs-fuse` on the real IPSW dmgs (volume index and the sealed-snapshot volumes), and the iOS kernel accepting a volume written by the Linux hfsplus driver. The end-to-end runbook is `docs/BOOT_LINUX.md`. Still unverified on Linux: `renegade update` and the `renegade jb live|remove` paths, which were only run on macOS.
 
 ## Jailbreak userland
 

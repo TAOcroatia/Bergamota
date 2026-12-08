@@ -27,7 +27,7 @@ jobs:
           brew install bison glslang pkg-config >/dev/null 2>&1 || true
           mkdir -p "$GPU_METAL_WORK"
           python3 -m venv "$GPU_METAL_WORK/venv"
-          "$GPU_METAL_WORK/venv/bin/pip" install --quiet meson ninja mako pyyaml
+          "$GPU_METAL_WORK/venv/bin/pip" install --quiet meson ninja mako pyyaml packaging
           "$GPU_METAL_WORK/venv/bin/meson" --version
           xcrun --sdk iphoneos --show-sdk-path
           xcrun -sdk iphoneos metal --version 2>&1 | head -1

@@ -24,4 +24,14 @@ if n != 3:
     raise SystemExit(f'ccache: expected 3 "{needle}" in {path}, found {n}; update this script')
 open(path, 'w').write(s.replace(needle, ''))
 print(f'ccache: dropped {n} -MJ compile-database outputs (compiles are now cacheable)')
+
+# The .o.json files fed do_build_compile_commands_json. It is only a developer convenience and it
+# makes `make install` fail when the files are absent, so stop building it. Nothing else reads it.
+path = 'makedefs/MakeInc.kernel'
+s = open(path).read()
+needle = 'do_build_all:: do_build_compile_commands_json\n'
+if needle not in s:
+    raise SystemExit(f'ccache: "{needle}" not found in {path}; update this script')
+open(path, 'w').write(s.replace(needle, ''))
+print('ccache: dropped the compile_commands.json build dependency')
 PY

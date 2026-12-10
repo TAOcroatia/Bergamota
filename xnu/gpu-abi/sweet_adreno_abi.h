@@ -242,6 +242,7 @@ struct sweet_gpu_bo_sync {
  *  18 CM3_FW_INIT_RESULT   19 SMMU CB1 FSR   20/21 CB1 FAR lo/hi   22 CB1 FSYNR0   23 sGFSR   24 sGFSYNR0   25 CB1 SCTLR
  *  26 CP_RB_RPTR  27 CP_RB_WPTR  28 CP_STATUS_1  29 RBBM_STATUS  30 CP_HW_FAULT  31 CP_INTERRUPT_STATUS  32 RBBM_INT_0_STATUS
  *  33 CP_SQE_CNTL  34 CP_PROTECT_STATUS  35/36 CP_IB1_BASE lo/hi  37 CP_IB1_REM_SIZE  38 CP_ALWAYS_ON_COUNTER  39 CP_RB_BASE
+ *  80 SMMU CB1 FSYNR1 (security state / transaction type of the faulting access)
  *  40/41 SP_VS_TEX_CONST lo/hi   42/43 SP_FS_TEX_CONST lo/hi   44/45 SP_VS_TEX_SAMP lo/hi   46/47 SP_FS_TEX_SAMP lo/hi
  *  48/49 SP_VS_OBJ_START lo/hi   50/51 SP_FS_OBJ_START lo/hi   52 VFD_INDEX_OFFSET
  *  53/54 RB_MRT[0].BASE lo/hi   55/56 RB_MRT[1].BASE   57/58 RB_DEPTH_BUFFER_BASE   77/78 RB_MRT[2].BASE   79 RB_MRT[3].BASE lo
@@ -249,7 +250,7 @@ struct sweet_gpu_bo_sync {
  *  63/64, 65/66, 67/68, 69/70, 71/72, 73/74, 75/76 VFD_FETCH[1..7].BASE lo/hi
  * A translation fault is on an address the CP fetched; whichever of these (or that address minus a small
  * multiple of a stride/pitch) equals the FAR names the register that carried the leaked value. */
-#define SWEET_GPU_DEBUG_WORDS           80
+#define SWEET_GPU_DEBUG_WORDS           82
 struct sweet_gpu_debug {
 	uint32_t w[SWEET_GPU_DEBUG_WORDS];
 };

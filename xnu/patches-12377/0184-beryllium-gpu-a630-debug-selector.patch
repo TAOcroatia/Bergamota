@@ -24,7 +24,7 @@ index 615dbdfa0cb4ae5f99297623f53c1b2b050dbc89..bda5e258f70d0e9c8fbd3c8629300d54
  	case 6:  *value = 0x100000; return true;                /* GMEM_BASE */
  	case 7:  *value = 1; return true;                       /* PRIORITIES */
  	case 8:  *value = 0; return true;                       /* PP_PGTABLE */
-@@ -2510,17 +2514,140 @@ sweet_gpu_fence_done(uint32_t fence)
+@@ -2510,17 +2514,141 @@ sweet_gpu_fence_done(uint32_t fence)
  	return (int32_t)(v - fence) >= 0;
  }
  
@@ -34,7 +34,7 @@ index 615dbdfa0cb4ae5f99297623f53c1b2b050dbc89..bda5e258f70d0e9c8fbd3c8629300d54
 + * (CX is up); the GPU core is only read when the GX GDSC and the gfx3d clock are on, so a collapsed GX
 + * produces numbers instead of a bus hang. Index meaning is in sweet_adreno_abi.h.
 + */
-+#define DBG_N 80
++#define DBG_N 82
 +void
 +sweet_gpu_debug(uint32_t *w)
 +{
@@ -74,6 +74,7 @@ index 615dbdfa0cb4ae5f99297623f53c1b2b050dbc89..bda5e258f70d0e9c8fbd3c8629300d54
 +		w[23] = gpu_rd(smmu_base, SMMU_sGFSR);
 +		w[24] = gpu_rd(smmu_base, SMMU_sGFSYNR0);
 +		w[25] = gpu_rd(b, SMMU_CB_SCTLR);
++		w[80] = gpu_rd(b, SMMU_CB_FSYNR0 + 4);   /* FSYNR1: SS/transaction type (what kind of access faulted) */
 +	}
 +	if (core) {
 +		w[26] = gpu_r(A6XX_CP_RB_RPTR);
@@ -159,8 +160,8 @@ index 615dbdfa0cb4ae5f99297623f53c1b2b050dbc89..bda5e258f70d0e9c8fbd3c8629300d54
 +	    why, w[0] & 1, (w[0] >> 1) & 1, w[1], w[2], w[3], w[4], w[13], w[9], w[8], w[14]);
 +	printf("SWEET GPU: %s: GX gdscr %#x gfx3d cbcr %#x CX gdscr %#x; submitted %u completed %u soft WPTR %u\n",
 +	    why, w[5], w[7], w[6], w[15], w[17], w[16]);
-+	printf("SWEET GPU: %s: SMMU CB1 FSR %#x FAR %#x%08x FSYNR0 %#x SCTLR %#x sGFSR %#x sGFSYNR0 %#x\n",
-+	    why, w[19], w[21], w[20], w[22], w[25], w[23], w[24]);
++	printf("SWEET GPU: %s: SMMU CB1 FSR %#x FAR %#x%08x FSYNR0 %#x FSYNR1 %#x SCTLR %#x sGFSR %#x sGFSYNR0 %#x\n",
++	    why, w[19], w[21], w[20], w[22], w[80], w[25], w[23], w[24]);
 +	if (w[0] & 1) {
 +		printf("SWEET GPU: %s: CP RPTR %u WPTR %u SQE_CNTL %#x STATUS_1 %#x RBBM_STATUS %#x HW_FAULT %#x CP_IRQ %#x PROTECT %#x RBBM_IRQ %#x IB1 %#x%08x rem %u\n",
 +		    why, w[26], w[27], w[33], w[28], w[29], w[30], w[31], w[34], w[32], w[36], w[35], w[37]);
@@ -271,7 +272,7 @@ index 60c8367ae880f59e2367374b1bce0590b8cffb2b..68fe41a67cf3b77f240d2608a3925333
  };
  
  /* Memory mapping: IOConnectMapMemory64(conn, memoryType = BO handle, task, &addr, &size,
-@@ -191,6 +192,27 @@ struct sweet_gpu_bo_sync {
+@@ -191,6 +192,28 @@ struct sweet_gpu_bo_sync {
  	uint64_t size;
  };
  
@@ -284,6 +285,7 @@ index 60c8367ae880f59e2367374b1bce0590b8cffb2b..68fe41a67cf3b77f240d2608a3925333
 + *  18 CM3_FW_INIT_RESULT   19 SMMU CB1 FSR   20/21 CB1 FAR lo/hi   22 CB1 FSYNR0   23 sGFSR   24 sGFSYNR0   25 CB1 SCTLR
 + *  26 CP_RB_RPTR  27 CP_RB_WPTR  28 CP_STATUS_1  29 RBBM_STATUS  30 CP_HW_FAULT  31 CP_INTERRUPT_STATUS  32 RBBM_INT_0_STATUS
 + *  33 CP_SQE_CNTL  34 CP_PROTECT_STATUS  35/36 CP_IB1_BASE lo/hi  37 CP_IB1_REM_SIZE  38 CP_ALWAYS_ON_COUNTER  39 CP_RB_BASE
++ *  80 SMMU CB1 FSYNR1 (security state / transaction type of the faulting access)
 + *  40/41 SP_VS_TEX_CONST lo/hi   42/43 SP_FS_TEX_CONST lo/hi   44/45 SP_VS_TEX_SAMP lo/hi   46/47 SP_FS_TEX_SAMP lo/hi
 + *  48/49 SP_VS_OBJ_START lo/hi   50/51 SP_FS_OBJ_START lo/hi   52 VFD_INDEX_OFFSET
 + *  53/54 RB_MRT[0].BASE lo/hi   55/56 RB_MRT[1].BASE   57/58 RB_DEPTH_BUFFER_BASE   77/78 RB_MRT[2].BASE   79 RB_MRT[3].BASE lo
@@ -291,7 +293,7 @@ index 60c8367ae880f59e2367374b1bce0590b8cffb2b..68fe41a67cf3b77f240d2608a3925333
 + *  63/64, 65/66, 67/68, 69/70, 71/72, 73/74, 75/76 VFD_FETCH[1..7].BASE lo/hi
 + * A translation fault is on an address the CP fetched; whichever of these (or that address minus a small
 + * multiple of a stride/pitch) equals the FAR names the register that carried the leaked value. */
-+#define SWEET_GPU_DEBUG_WORDS           80
++#define SWEET_GPU_DEBUG_WORDS           82
 +struct sweet_gpu_debug {
 +	uint32_t w[SWEET_GPU_DEBUG_WORDS];
 +};

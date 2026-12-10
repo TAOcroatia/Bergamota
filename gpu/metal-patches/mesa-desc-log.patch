@@ -1,9 +1,9 @@
 diff --git a/patches/mesa-26.2/ios-desc-log.patch b/patches/mesa-26.2/ios-desc-log.patch
 new file mode 100644
-index 0000000..615e9a7
+index 0000000..f71a00c
 --- /dev/null
 +++ b/patches/mesa-26.2/ios-desc-log.patch
-@@ -0,0 +1,294 @@
+@@ -0,0 +1,346 @@
 +diff --git a/src/freedreno/fdl/fd6_view.cc b/src/freedreno/fdl/fd6_view.cc
 +index 3ddcf0b..d4dcb16 100644
 +--- a/src/freedreno/fdl/fd6_view.cc
@@ -84,6 +84,58 @@ index 0000000..615e9a7
 +    view->width = width;
 +    view->height = height;
 +    view->need_y2_align =
++diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
++index b04617d..3494e8a 100644
++--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
+++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
++@@ -30,6 +30,35 @@
++ #include "tu_tracepoints.h"
++ #include "tu_trace_bin_layout.h"
++ 
+++/* ios-ds-check: Bergamota diagnostic. A draw state is a {GPU address, dword count} pair the CP reads with
+++ * CP_SET_DRAW_STATE, and it is the one GPU address path that is neither a descriptor (ios-desc-log) nor an
+++ * IB binding (chl): if one of these is stale or a CPU pointer, the CP faults at that address, which is how
+++ * the SpringBoard fault looks (in-window but above every BO, 128-byte aligned). Bad ones only, to
+++ * /private/var/tmp/tu-ib.log. */
+++#include <stdarg.h>
+++#include <stdio.h>
+++#include <unistd.h>
+++
+++static void
+++ios_ds_line(const char *fmt, ...)
+++{
+++   char buf[384], msg[320];
+++   va_list ap;
+++   int n;
+++   va_start(ap, fmt);
+++   vsnprintf(msg, sizeof(msg), fmt, ap);
+++   va_end(ap);
+++   n = snprintf(buf, sizeof(buf), "[%d] %s\n", (int)getpid(), msg);
+++   if (n > 0 && n < (int)sizeof(buf)) {
+++      int fd = open("/private/var/tmp/tu-ib.log", O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+++      if (fd >= 0) {
+++         ssize_t w = write(fd, buf, n);
+++         (void)w;
+++         close(fd);
+++      }
+++   }
+++}
+++
++ enum tu_cmd_buffer_status {
++    TU_CMD_BUFFER_STATUS_IDLE = 0,
++    TU_CMD_BUFFER_STATUS_ACTIVE = 1,
++@@ -1157,6 +1186,11 @@ void
++ tu_cs_emit_draw_state(struct tu_cs *cs, uint32_t id, struct tu_draw_state state)
++ {
++    uint32_t enable_mask;
+++
+++   if (state.iova && (state.iova < 0x80000000ull || state.iova >= 0x82000000ull))
+++      ios_ds_line("DRAWSTATE-BAD id=%u iova=%#llx size=%u writeable=%d", id,
+++                  (unsigned long long)state.iova, state.size, (int)state.writeable);
+++
++    switch (id) {
++    case TU_DRAW_STATE_VS:
++    case TU_DRAW_STATE_FS:
 +diff --git a/src/freedreno/vulkan/tu_descriptor_set.cc b/src/freedreno/vulkan/tu_descriptor_set.cc
 +index 2ff6826..8d2d925 100644
 +--- a/src/freedreno/vulkan/tu_descriptor_set.cc

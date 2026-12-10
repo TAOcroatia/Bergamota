@@ -1,9 +1,9 @@
 diff --git a/patches/mesa-26.2/ios-desc-log.patch b/patches/mesa-26.2/ios-desc-log.patch
 new file mode 100644
-index 0000000..f71a00c
+index 0000000..3820790
 --- /dev/null
 +++ b/patches/mesa-26.2/ios-desc-log.patch
-@@ -0,0 +1,346 @@
+@@ -0,0 +1,390 @@
 +diff --git a/src/freedreno/fdl/fd6_view.cc b/src/freedreno/fdl/fd6_view.cc
 +index 3ddcf0b..d4dcb16 100644
 +--- a/src/freedreno/fdl/fd6_view.cc
@@ -85,10 +85,10 @@ index 0000000..f71a00c
 +    view->height = height;
 +    view->need_y2_align =
 +diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
-+index b04617d..3494e8a 100644
++index b04617d..2425585 100644
 +--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
 ++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
-+@@ -30,6 +30,35 @@
++@@ -30,6 +30,36 @@
 + #include "tu_tracepoints.h"
 + #include "tu_trace_bin_layout.h"
 + 
@@ -97,6 +97,7 @@ index 0000000..f71a00c
 ++ * IB binding (chl): if one of these is stale or a CPU pointer, the CP faults at that address, which is how
 ++ * the SpringBoard fault looks (in-window but above every BO, 128-byte aligned). Bad ones only, to
 ++ * /private/var/tmp/tu-ib.log. */
+++#include <fcntl.h>
 ++#include <stdarg.h>
 ++#include <stdio.h>
 ++#include <unistd.h>
@@ -124,7 +125,7 @@ index 0000000..f71a00c
 + enum tu_cmd_buffer_status {
 +    TU_CMD_BUFFER_STATUS_IDLE = 0,
 +    TU_CMD_BUFFER_STATUS_ACTIVE = 1,
-+@@ -1157,6 +1186,11 @@ void
++@@ -1157,6 +1187,11 @@ void
 + tu_cs_emit_draw_state(struct tu_cs *cs, uint32_t id, struct tu_draw_state state)
 + {
 +    uint32_t enable_mask;
@@ -236,10 +237,10 @@ index 0000000..f71a00c
 +       memcpy(dst, iview->view.storage_descriptor, sizeof(iview->view.storage_descriptor));
 +    } else {
 +diff --git a/src/freedreno/vulkan/tu_knl_drm_msm.cc b/src/freedreno/vulkan/tu_knl_drm_msm.cc
-+index 84ab61f..87f33d3 100644
++index 84ab61f..7ac95ee 100644
 +--- a/src/freedreno/vulkan/tu_knl_drm_msm.cc
 ++++ b/src/freedreno/vulkan/tu_knl_drm_msm.cc
-+@@ -28,6 +28,101 @@
++@@ -28,6 +28,143 @@
 + #include "tu_queue.h"
 + #include "tu_rmv.h"
 + 
@@ -338,14 +339,57 @@ index 0000000..f71a00c
 ++   }
 ++}
 ++
+++/* Fallback for the same leak: the CP reads a draw state's *contents* (RB_MRT bases, VFD bases, descriptor
+++ * table addresses) from a BO, so a bad register value never appears in the IB dword stream. Scan the small
+++ * BOs of the submit (state/cmd/descriptor tables; big ones are textures and vertex data) for the same
+++ * 128-byte-aligned pattern. Only with /private/var/tmp/tu-ib.on, and only for the first few hundred submits
+++ * of a process, because it reads a few MB per submit. */
+++#define IOS_BO_SCAN_MAX_SIZE (64 * 1024)
+++#define IOS_BO_SCAN_MAX_BOS  4096
+++#define IOS_BO_SCAN_MAX_SUBMITS 300
+++
+++static void
+++ios_ib_scan_bos(struct tu_device *dev)
+++{
+++   if (!ios_ib_on() || ios_ib_submits > IOS_BO_SCAN_MAX_SUBMITS)
+++      return;
+++
+++   uint32_t nbo = dev->submit_bo_count;
+++   if (nbo > IOS_BO_SCAN_MAX_BOS)
+++      nbo = IOS_BO_SCAN_MAX_BOS;
+++
+++   for (uint32_t k = 0; k < nbo; k++) {
+++      struct tu_bo *bo = tu_device_lookup_bo(dev, dev->submit_bo_list[k].handle);
+++      if (!bo || !bo->map || bo->size < 64 || bo->size > IOS_BO_SCAN_MAX_SIZE)
+++         continue;
+++      const uint32_t *d = (const uint32_t *)bo->map;
+++      uint32_t n = (uint32_t)(bo->size / 4);
+++      for (uint32_t i = 0; i + 1 < n; i += 2) {
+++         uint32_t lo = d[i], hi = d[i + 1];
+++         if (hi != 0 || (lo & 0x7f) != 0 || lo < IOS_IB_VA_HI || lo >= 0xff000000u)
+++            continue;
+++         ios_ib_bad++;
+++         if (ios_ib_lines >= 4000)
+++            continue;
+++         ios_ib_lines++;
+++         ios_ib_line("BO-BAD iova=%#llx dw=%u lo=%#x ctx=%08x %08x %08x %08x %08x %08x %08x %08x",
+++                     (unsigned long long)bo->iova, i, lo,
+++                     i >= 4 ? d[i - 4] : 0, i >= 3 ? d[i - 3] : 0, i >= 2 ? d[i - 2] : 0,
+++                     i >= 1 ? d[i - 1] : 0, lo, hi,
+++                     i + 2 < n ? d[i + 2] : 0, i + 3 < n ? d[i + 3] : 0);
+++      }
+++   }
+++}
+++
 + static int
 + tu_drm_get_param(int fd, uint32_t param, uint64_t *value)
 + {
-+@@ -1501,6 +1596,8 @@ msm_queue_submit(struct tu_queue *queue, void *_submit,
++@@ -1501,6 +1638,9 @@ msm_queue_submit(struct tu_queue *queue, void *_submit,
 +          }
 +       }
 + 
 ++      ios_ib_scan_submit(submit);
+++      ios_ib_scan_bos(queue->device);
 ++
 +       struct drm_msm_gem_submit req = {
 +          .flags = flags,

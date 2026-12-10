@@ -1,9 +1,9 @@
 diff --git a/patches/mesa-26.2/ios-desc-log.patch b/patches/mesa-26.2/ios-desc-log.patch
 new file mode 100644
-index 0000000..3820790
+index 0000000..5f767f3
 --- /dev/null
 +++ b/patches/mesa-26.2/ios-desc-log.patch
-@@ -0,0 +1,390 @@
+@@ -0,0 +1,394 @@
 +diff --git a/src/freedreno/fdl/fd6_view.cc b/src/freedreno/fdl/fd6_view.cc
 +index 3ddcf0b..d4dcb16 100644
 +--- a/src/freedreno/fdl/fd6_view.cc
@@ -237,10 +237,10 @@ index 0000000..3820790
 +       memcpy(dst, iview->view.storage_descriptor, sizeof(iview->view.storage_descriptor));
 +    } else {
 +diff --git a/src/freedreno/vulkan/tu_knl_drm_msm.cc b/src/freedreno/vulkan/tu_knl_drm_msm.cc
-+index 84ab61f..7ac95ee 100644
++index 84ab61f..d4566f8 100644
 +--- a/src/freedreno/vulkan/tu_knl_drm_msm.cc
 ++++ b/src/freedreno/vulkan/tu_knl_drm_msm.cc
-+@@ -28,6 +28,143 @@
++@@ -28,6 +28,147 @@
 + #include "tu_queue.h"
 + #include "tu_rmv.h"
 + 
@@ -346,13 +346,17 @@ index 0000000..3820790
 ++ * of a process, because it reads a few MB per submit. */
 ++#define IOS_BO_SCAN_MAX_SIZE (64 * 1024)
 ++#define IOS_BO_SCAN_MAX_BOS  4096
-++#define IOS_BO_SCAN_MAX_SUBMITS 300
+++#define IOS_BO_SCAN_MAX_SCANS 1500
+++
+++static unsigned ios_ib_boscans;
 ++
 ++static void
 ++ios_ib_scan_bos(struct tu_device *dev)
 ++{
-++   if (!ios_ib_on() || ios_ib_submits > IOS_BO_SCAN_MAX_SUBMITS)
+++   /* Its own budget: a frame has several IBs, so keying this on the IB counter stopped it after a few seconds. */
+++   if (!ios_ib_on() || ios_ib_boscans >= IOS_BO_SCAN_MAX_SCANS)
 ++      return;
+++   ios_ib_boscans++;
 ++
 ++   uint32_t nbo = dev->submit_bo_count;
 ++   if (nbo > IOS_BO_SCAN_MAX_BOS)
@@ -384,7 +388,7 @@ index 0000000..3820790
 + static int
 + tu_drm_get_param(int fd, uint32_t param, uint64_t *value)
 + {
-+@@ -1501,6 +1638,9 @@ msm_queue_submit(struct tu_queue *queue, void *_submit,
++@@ -1501,6 +1642,9 @@ msm_queue_submit(struct tu_queue *queue, void *_submit,
 +          }
 +       }
 + 

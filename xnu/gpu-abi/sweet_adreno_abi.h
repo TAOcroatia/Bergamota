@@ -233,7 +233,7 @@ struct sweet_gpu_bo_sync {
 	uint64_t size;
 };
 
-/* SWEET_GPU_SEL_DEBUG: word index -> meaning. GPU-core words (26..39) are 0 unless w[0] bit0 is set.
+/* SWEET_GPU_SEL_DEBUG: word index -> meaning. GPU-core words (26..39, 40..79) are 0 unless w[0] bit0 is set.
  *  0 flags: bit0 GPU core readable (GX GDSC on + gfx3d clock on), bit1 lost, bit2 ready
  *  1 GMU RPMH_POWER_STATE (0xf = hardware slumber)   2 SPTPRAC_PWR_CLK_STATUS   3 AO_AHB_FENCE_CTRL (0 = allow)
  *  4 AHB_FENCE_STATUS (dropped accesses)   5 gpucc GX GDSCR (bit31 = on)   6 gpucc CX GDSCR   7 gx_gfx3d CBCR (bit31 = off)
@@ -241,8 +241,15 @@ struct sweet_gpu_bo_sync {
  *  13 PWR_COL_KEEPALIVE   14 AO_HOST_INTERRUPT_STATUS   15 last submitted seqno   16 soft ring WPTR   17 completed seqno (fence word)
  *  18 CM3_FW_INIT_RESULT   19 SMMU CB1 FSR   20/21 CB1 FAR lo/hi   22 CB1 FSYNR0   23 sGFSR   24 sGFSYNR0   25 CB1 SCTLR
  *  26 CP_RB_RPTR  27 CP_RB_WPTR  28 CP_STATUS_1  29 RBBM_STATUS  30 CP_HW_FAULT  31 CP_INTERRUPT_STATUS  32 RBBM_INT_0_STATUS
- *  33 CP_SQE_CNTL  34 CP_PROTECT_STATUS  35/36 CP_IB1_BASE lo/hi  37 CP_IB1_REM_SIZE  38 CP_ALWAYS_ON_COUNTER  39 CP_RB_BASE */
-#define SWEET_GPU_DEBUG_WORDS           40
+ *  33 CP_SQE_CNTL  34 CP_PROTECT_STATUS  35/36 CP_IB1_BASE lo/hi  37 CP_IB1_REM_SIZE  38 CP_ALWAYS_ON_COUNTER  39 CP_RB_BASE
+ *  40/41 SP_VS_TEX_CONST lo/hi   42/43 SP_FS_TEX_CONST lo/hi   44/45 SP_VS_TEX_SAMP lo/hi   46/47 SP_FS_TEX_SAMP lo/hi
+ *  48/49 SP_VS_OBJ_START lo/hi   50/51 SP_FS_OBJ_START lo/hi   52 VFD_INDEX_OFFSET
+ *  53/54 RB_MRT[0].BASE lo/hi   55/56 RB_MRT[1].BASE   57/58 RB_DEPTH_BUFFER_BASE   77/78 RB_MRT[2].BASE   79 RB_MRT[3].BASE lo
+ *  59/60 VFD_FETCH[0].BASE lo/hi   61 VFD_FETCH[0].SIZE   62 VFD_FETCH[0].STRIDE
+ *  63/64, 65/66, 67/68, 69/70, 71/72, 73/74, 75/76 VFD_FETCH[1..7].BASE lo/hi
+ * A translation fault is on an address the CP fetched; whichever of these (or that address minus a small
+ * multiple of a stride/pitch) equals the FAR names the register that carried the leaked value. */
+#define SWEET_GPU_DEBUG_WORDS           80
 struct sweet_gpu_debug {
 	uint32_t w[SWEET_GPU_DEBUG_WORDS];
 };

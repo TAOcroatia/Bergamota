@@ -1,5 +1,34 @@
+diff --git a/air/chl_render.c.inc b/air/chl_render.c.inc
+index 20572ec..201cbb1 100644
+--- a/air/chl_render.c.inc
++++ b/air/chl_render.c.inc
+@@ -464,6 +464,12 @@ draw_prologue(struct chl_cmdbuf *cb, unsigned mtl_primitive, bool indexed, char
+          return -1;
+       }
+       VkDeviceSize off = cb->bind[0].off[b];
++      if (off > buf->size) {
++         say(why, why_size, "the vertex stream %u starts at offset %llu of a %zu-byte buffer", b,
++             (unsigned long long)off, buf->size);
++         return -1;
++      }
++      chl_addr_check("vertex buffer address", buf->addr + off);
+       d->vk.vkCmdBindVertexBuffers(cb->cb, b, 1, &buf->vk, &off);
+    }
+    return flush_bindings(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, &p->layout, why, why_size);
+@@ -494,6 +500,11 @@ chl_draw_indexed(struct chl_cmdbuf *cb, unsigned mtl_primitive, unsigned index_c
+    }
+    if (draw_prologue(cb, mtl_primitive, true, why, why_size) != 0)
+       return -1;
++   if (index_offset > index_buffer->size) {
++      say(why, why_size, "an indexed draw at offset %zu of a %zu-byte index buffer", index_offset, index_buffer->size);
++      return -1;
++   }
++   chl_addr_check("index buffer address", index_buffer->addr + index_offset);
+    cb_hold(cb, &index_buffer->o);
+    cb->dev->vk.vkCmdBindIndexBuffer(cb->cb, index_buffer->vk, index_offset, mtl_index_type ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
+    cb->dev->vk.vkCmdDrawIndexed(cb->cb, index_count, instances ? instances : 1, 0, base_vertex, base_instance);
 diff --git a/air/chl_vk.c b/air/chl_vk.c
-index 36589da..127ef71 100644
+index 36589da..08f0bab 100644
 --- a/air/chl_vk.c
 +++ b/air/chl_vk.c
 @@ -70,7 +70,7 @@ say(char *why, size_t why_size, const char *fmt, ...)
@@ -19,7 +48,7 @@ index 36589da..127ef71 100644
     VkImageView storage[16];       /* single-level views for image stores, by level */
     struct chl_view_cache att[8];  /* single-level single-layer attachment views */
     unsigned n_att;
-@@ -884,7 +885,31 @@ chl_buffer_create(struct chl_device *d, size_t size, char *why, size_t why_size)
+@@ -884,7 +885,35 @@ chl_buffer_create(struct chl_device *d, size_t size, char *why, size_t why_size)
  
  void *chl_buffer_contents(struct chl_buffer *b) { return b->map; }
  size_t chl_buffer_length(const struct chl_buffer *b) { return b->size; }
@@ -27,14 +56,17 @@ index 36589da..127ef71 100644
 +
 +/* Diagnostic for the SpringBoard SMMU fault: a CPU pointer used as a GPU address. Logs (once per unique
 + * address, into /private/var/tmp/chl-addr.log) any buffer/texture device address that is not inside the
-+ * kernel's GPU address space (0x80000000-0x100000000, docs: client VA). A clean hit means a CPU pointer
++ * kernel's client VA range, which in practice is the first few MB after 0x80000000 (the kernel's iova
++ * allocator is first-fit from there; the highest seen is 0x81xxxxxx). A clean hit means a CPU pointer
 + * leaked into a descriptor; no hit means the fault is a miscompiled offset. */
++#define CHL_VA_LO 0x80000000ull
++#define CHL_VA_HI 0x82000000ull
 +static void
 +chl_addr_check(const char *what, uint64_t addr)
 +{
 +   static uint64_t seen[32];
 +   static unsigned nseen;
-+   if (addr >= 0x80000000ull && addr < 0x100000000ull)
++   if (addr >= CHL_VA_LO && addr < CHL_VA_HI)
 +      return;
 +   for (unsigned i = 0; i < nseen; i++)
 +      if (seen[i] == addr)
@@ -43,7 +75,8 @@ index 36589da..127ef71 100644
 +      seen[nseen++] = addr;
 +   FILE *f = fopen("/private/var/tmp/chl-addr.log", "a");
 +   if (f) {
-+      fprintf(f, "%s: GPU address %#llx is NOT in 0x80000000-0x100000000\n", what, (unsigned long long)addr);
++      fprintf(f, "%s: GPU address %#llx is NOT in %#llx-%#llx\n", what, (unsigned long long)addr,
++              (unsigned long long)CHL_VA_LO, (unsigned long long)CHL_VA_HI);
 +      fclose(f);
 +   }
 +}
@@ -52,7 +85,7 @@ index 36589da..127ef71 100644
  
  /* ---------------------------------------------------------------------------------------------------------------------
   * Textures
-@@ -1095,6 +1120,10 @@ chl_texture_create(struct chl_device *d, const struct chl_texture_desc *desc, ch
+@@ -1095,6 +1124,10 @@ chl_texture_create(struct chl_device *d, const struct chl_texture_desc *desc, ch
        return NULL;
     }
     t->view = make_view(t, view_type(t->type), 0, mips, 0, layers, true);
@@ -63,7 +96,7 @@ index 36589da..127ef71 100644
     transition_new_image(d, t);
     return t;
  }
-@@ -1147,6 +1176,7 @@ chl_texture_from_iosurface(struct chl_device *d, const struct chl_texture_desc *
+@@ -1147,6 +1180,7 @@ chl_texture_from_iosurface(struct chl_device *d, const struct chl_texture_desc *
        sbo_give_back(pfd, &sb);
        return NULL;
     }
@@ -71,7 +104,7 @@ index 36589da..127ef71 100644
     /* Client memory (another process's pages, CoreUI's icon images among them): the kernel maps it read-only and with no
      * scratch tail after it, and the GPU's texture and tile fetches read past an image's last row, into the unmapped guard
      * page after every BO (SMMU faults while SpringBoard drew icons, 2026-10-26). Such a surface is copied instead
-@@ -1175,6 +1205,7 @@ chl_texture_from_iosurface(struct chl_device *d, const struct chl_texture_desc *
+@@ -1175,6 +1209,7 @@ chl_texture_from_iosurface(struct chl_device *d, const struct chl_texture_desc *
     t->width = w, t->height = h, t->depth = 1, t->levels = 1, t->layers = 1, t->samples = 1;
     t->usage = desc->usage ? desc->usage : (CHL_USAGE_SHADER_READ | CHL_USAGE_RENDER_TARGET);
     t->surface_handle = sb.handle;
@@ -79,7 +112,15 @@ index 36589da..127ef71 100644
     memcpy(t->swizzle, desc->swizzle, 4);
     VkFormatProperties fp;
     d->vk.vkGetPhysicalDeviceFormatProperties(d->pd, f->vk, &fp);
-@@ -2141,6 +2172,7 @@ flush_bindings(struct chl_cmdbuf *cb, VkPipelineBindPoint bp, const struct chl_l
+@@ -1272,6 +1307,7 @@ chl_texture_view(struct chl_texture *parent, unsigned pixel_format, unsigned typ
+    obj_retain(&root->o);
+    v->parent = root;
+    v->image = root->image;
++   v->addr = root->addr;   /* the view's memory is the parent's: keep it visible to chl_addr_check */
+    v->fmt = f;
+    v->vkfmt = f->vk;
+    v->type = type;
+@@ -2141,6 +2177,7 @@ flush_bindings(struct chl_cmdbuf *cb, VkPipelineBindPoint bp, const struct chl_l
           VkDeviceSize range = b->size - aligned;
           if (t == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER && range > d->props.limits.maxUniformBufferRange)
              range = d->props.limits.maxUniformBufferRange;
@@ -87,7 +128,7 @@ index 36589da..127ef71 100644
           bi[nw] = (VkDescriptorBufferInfo){ b->vk, aligned, range };
           w[nw].pBufferInfo = &bi[nw];
           push[stage * 32 + n] = (uint32_t)(off - aligned);
-@@ -2153,8 +2185,10 @@ flush_bindings(struct chl_cmdbuf *cb, VkPipelineBindPoint bp, const struct chl_l
+@@ -2153,8 +2190,10 @@ flush_bindings(struct chl_cmdbuf *cb, VkPipelineBindPoint bp, const struct chl_l
              level = tx && l->level[i] >= tx->levels ? tx->levels - 1 : l->level[i];
           }
           VkImageView v = VK_NULL_HANDLE;

@@ -1,0 +1,198 @@
+diff --git a/patches/mesa-26.2/ios-desc-log.patch b/patches/mesa-26.2/ios-desc-log.patch
+new file mode 100644
+index 0000000..cc0f38c
+--- /dev/null
++++ b/patches/mesa-26.2/ios-desc-log.patch
+@@ -0,0 +1,179 @@
++diff --git a/src/freedreno/fdl/fd6_view.cc b/src/freedreno/fdl/fd6_view.cc
++index 3ddcf0b..d4dcb16 100644
++--- a/src/freedreno/fdl/fd6_view.cc
+++++ b/src/freedreno/fdl/fd6_view.cc
++@@ -11,6 +11,53 @@
++ #include "freedreno_layout.h"
++ #include "fd6_format_table.h"
++ 
+++/* ios-desc-log: Bergamota diagnostic. A texture/image descriptor is the last place a GPU address is made below
+++ * the Vulkan API, so a descriptor whose base/flag address is outside the kernel's GPU address range
+++ * (client VA 0x80000000-0x100000000, in practice < 0x82000000) is a CPU pointer that leaked into the GPU.
+++ * Logs to /private/var/tmp/tu-desc.log; the per-view line only with /private/var/tmp/tu-desc.on. */
+++#include <fcntl.h>
+++#include <stdarg.h>
+++#include <stdio.h>
+++#include <string.h>
+++#include <unistd.h>
+++
+++static int
+++ios_desc_on(void)
+++{
+++   static int on;
+++   if (on == 0)
+++      on = access("/private/var/tmp/tu-desc.on", F_OK) == 0 ? 1 : 2;
+++   return on == 1;
+++}
+++
+++static void
+++ios_desc_line(const char *fmt, ...)
+++{
+++   char buf[512], msg[448];
+++   va_list ap;
+++   int n;
+++   va_start(ap, fmt);
+++   vsnprintf(msg, sizeof(msg), fmt, ap);
+++   va_end(ap);
+++   n = snprintf(buf, sizeof(buf), "[%d] %s\n", (int)getpid(), msg);
+++   if (n > 0 && n < (int)sizeof(buf)) {
+++      int fd = open("/private/var/tmp/tu-desc.log", O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+++      if (fd >= 0) {
+++         ssize_t w = write(fd, buf, n);
+++         (void)w;
+++         close(fd);
+++      }
+++   }
+++}
+++
+++#define IOS_VA_LO 0x80000000ull
+++#define IOS_VA_HI 0x82000000ull
+++static int
+++ios_va_bad(uint64_t va)
+++{
+++   return va != 0 && (va < IOS_VA_LO || va >= IOS_VA_HI);
+++}
+++
++ static enum a6xx_tex_type
++ fdl6_tex_type(enum fdl_view_type type, bool storage)
++ {
++@@ -534,6 +581,21 @@ fdl6_view_init(struct fdl6_view *view, const struct fdl_layout **layouts,
++    if (is_d24s8 || blit_format == FMT6_Z24_UNORM_S8_UINT_AS_R8G8B8A8)
++       blit_format = FMT6_Z24_UNORM_S8_UINT;
++ 
+++   if (ios_desc_on())
+++      ios_desc_line("VIEW iova=%#llx off=%#llx base=%#llx ubwc=%#llx fmt=%s type=%d %ux%u d=%u lvl=%u+%u lyr=%u+%u ubwc_en=%d tile=%d mips=%u layrs=%u%s%s",
+++                    (unsigned long long)args->iova, (unsigned long long)view->offset,
+++                    (unsigned long long)base_addr, (unsigned long long)ubwc_addr,
+++                    util_format_name(args->format), (int)args->type, width, height, depth,
+++                    args->base_miplevel, args->level_count, args->base_array_layer, args->layer_count,
+++                    (int)ubwc_enabled, (int)layout->tile_mode, layout->mip_levels, layout->depth0,
+++                    ios_va_bad(base_addr) ? " BASE-BAD" : "", ios_va_bad(ubwc_addr) ? " UBWC-BAD" : "");
+++   if (ios_va_bad(base_addr) || ios_va_bad(ubwc_addr))
+++      ios_desc_line("VIEW-BAD iova=%#llx base=%#llx ubwc=%#llx fmt=%s %ux%u lvl=%u lyr=%u desc=%08x %08x %08x %08x %08x %08x %08x %08x",
+++                    (unsigned long long)args->iova, (unsigned long long)base_addr, (unsigned long long)ubwc_addr,
+++                    util_format_name(args->format), width, height, args->base_miplevel, args->base_array_layer,
+++                    view->descriptor[0], view->descriptor[1], view->descriptor[2], view->descriptor[3],
+++                    view->descriptor[4], view->descriptor[5], view->descriptor[6], view->descriptor[7]);
+++
++    view->width = width;
++    view->height = height;
++    view->need_y2_align =
++diff --git a/src/freedreno/vulkan/tu_descriptor_set.cc b/src/freedreno/vulkan/tu_descriptor_set.cc
++index 2ff6826..8d2d925 100644
++--- a/src/freedreno/vulkan/tu_descriptor_set.cc
+++++ b/src/freedreno/vulkan/tu_descriptor_set.cc
++@@ -35,6 +35,53 @@
++ #include "tu_subsampled_image.h"
++ #include "fdl/fd6_format_table.h"
++ 
+++/* ios-desc-log: Bergamota diagnostic. Every GPU address a shader can be handed (UBO, SSBO/buffer, image) passes
+++ * through these writers, so a 64-bit value outside the kernel's client VA range (0x80000000-0x100000000, in
+++ * practice < 0x82000000) is a CPU pointer that leaked into a descriptor. /private/var/tmp/tu-desc.log;
+++ * /private/var/tmp/tu-desc.on also logs the good ones. */
+++#include <fcntl.h>
+++#include <stdarg.h>
+++#include <stdio.h>
+++#include <string.h>
+++#include <unistd.h>
+++
+++static int
+++ios_desc_on(void)
+++{
+++   static int on;
+++   if (on == 0)
+++      on = access("/private/var/tmp/tu-desc.on", F_OK) == 0 ? 1 : 2;
+++   return on == 1;
+++}
+++
+++static void
+++ios_desc_line(const char *fmt, ...)
+++{
+++   char buf[640], msg[576];
+++   va_list ap;
+++   int n;
+++   va_start(ap, fmt);
+++   vsnprintf(msg, sizeof(msg), fmt, ap);
+++   va_end(ap);
+++   n = snprintf(buf, sizeof(buf), "[%d] %s\n", (int)getpid(), msg);
+++   if (n > 0 && n < (int)sizeof(buf)) {
+++      int fd = open("/private/var/tmp/tu-desc.log", O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+++      if (fd >= 0) {
+++         ssize_t w = write(fd, buf, n);
+++         (void)w;
+++         close(fd);
+++      }
+++   }
+++}
+++
+++#define IOS_VA_LO 0x80000000ull
+++#define IOS_VA_HI 0x82000000ull
+++static int
+++ios_va_bad(uint64_t va)
+++{
+++   return va != 0 && (va < IOS_VA_LO || va >= IOS_VA_HI);
+++}
+++
++ static inline uint8_t *
++ pool_base(struct tu_descriptor_pool *pool)
++ {
++@@ -1137,6 +1184,9 @@ write_buffer_descriptor_addr(const struct tu_device *device,
++    uint64_t va = buffer_info->address;
++    uint32_t range = buffer_info->range;
++ 
+++   if (ios_va_bad(va) || ios_desc_on())
+++      ios_desc_line("BUF va=%#llx range=%u%s", (unsigned long long)va, range, ios_va_bad(va) ? " VA-BAD" : "");
+++
++    if (info->props.storage_16bit) {
++       fdl6_buffer_view_init<CHIP>(dst, PIPE_FORMAT_R16_UINT, tu_swiz(X, Y, Z, W), va, range, 1, ssbo_emulation_mode);
++       dst += FDL6_TEX_CONST_DWORDS;
++@@ -1178,6 +1228,8 @@ write_ubo_descriptor_addr(uint32_t *dst,
++    uint64_t va = buffer_info->address;
++    /* The HW range is in vec4 units */
++    uint32_t range = va ? DIV_ROUND_UP(buffer_info->range, 16) : 0;
+++   if (ios_va_bad(va) || ios_desc_on())
+++      ios_desc_line("UBO va=%#llx range=%u%s", (unsigned long long)va, range, ios_va_bad(va) ? " VA-BAD" : "");
++    dst[0] = A6XX_UBO_0_BASE_LO(va);
++    dst[1] = A6XX_UBO_1_BASE_HI(va >> 32) | A6XX_UBO_1_SIZE(range);
++ 
++@@ -1204,6 +1256,21 @@ write_image_descriptor(uint32_t *dst,
++ 
++    VK_FROM_HANDLE(tu_image_view, iview, image_info->imageView);
++ 
+++   if (ios_va_bad(iview->view.base_addr) || ios_va_bad(iview->view.ubwc_addr) || ios_desc_on()) {
+++      bool bad = ios_va_bad(iview->view.base_addr) || ios_va_bad(iview->view.ubwc_addr);
+++      ios_desc_line("IMG dst=%p type=%d base=%#llx ubwc=%#llx %ux%u off=%#x%s%s desc=%08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x",
+++                    (void *)dst, (int)descriptor_type, (unsigned long long)iview->view.base_addr,
+++                    (unsigned long long)iview->view.ubwc_addr, iview->view.width, iview->view.height,
+++                    iview->view.offset,
+++                    bad ? " BASE-BAD" : "", ios_va_bad(iview->view.ubwc_addr) ? "/UBWC-BAD" : "",
+++                    iview->view.descriptor[0], iview->view.descriptor[1], iview->view.descriptor[2],
+++                    iview->view.descriptor[3], iview->view.descriptor[4], iview->view.descriptor[5],
+++                    iview->view.descriptor[6], iview->view.descriptor[7], iview->view.descriptor[8],
+++                    iview->view.descriptor[9], iview->view.descriptor[10], iview->view.descriptor[11],
+++                    iview->view.descriptor[12], iview->view.descriptor[13], iview->view.descriptor[14],
+++                    iview->view.descriptor[15]);
+++   }
+++
++    if (descriptor_type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) {
++       memcpy(dst, iview->view.storage_descriptor, sizeof(iview->view.storage_descriptor));
++    } else {
+diff --git a/turnip/build-turnip.sh b/turnip/build-turnip.sh
+index 68f4b48..251ccc2 100755
+--- a/turnip/build-turnip.sh
++++ b/turnip/build-turnip.sh
+@@ -25,7 +25,7 @@ mkdir -p "$D"
+ cd "$D"
+ if [ ! -d mesa ]; then
+   git clone -q --shared "$MESA" mesa
+-  for p in air-frontend ir3-round-default ir3-ssbo-subdword ir3-context-error-return ir3-disk-cache-macho turnip-ios; do
++  for p in air-frontend ir3-round-default ir3-ssbo-subdword ir3-context-error-return ir3-disk-cache-macho turnip-ios ios-desc-log; do
+     git -C mesa apply "$HERE/patches/mesa-26.2/$p.patch"
+   done
+   mkdir -p mesa/src/compiler/air

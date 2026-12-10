@@ -1,6 +1,6 @@
 name: GPU (Chlorophyll/Turnip) iOS arm64e
-# Mirror note: TAOcroatia/Bergamota-ci runs this file as zz-gpu.yml (a copy) until Actions is re-enabled
-# on the fork; keep the two in step if the workflow changes.
+# Mirror note: while GitHub keeps Actions disabled on the fork (TAOcroatia/Bergamota), the kernels and
+# userland are built from the mirror TAOcroatia/Bergamota-ci, which runs this same file.
 
 on:
   workflow_dispatch:

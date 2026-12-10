@@ -1,9 +1,9 @@
 diff --git a/patches/mesa-26.2/ios-desc-log.patch b/patches/mesa-26.2/ios-desc-log.patch
 new file mode 100644
-index 0000000..cc0f38c
+index 0000000..615e9a7
 --- /dev/null
 +++ b/patches/mesa-26.2/ios-desc-log.patch
-@@ -0,0 +1,179 @@
+@@ -0,0 +1,294 @@
 +diff --git a/src/freedreno/fdl/fd6_view.cc b/src/freedreno/fdl/fd6_view.cc
 +index 3ddcf0b..d4dcb16 100644
 +--- a/src/freedreno/fdl/fd6_view.cc
@@ -183,6 +183,121 @@ index 0000000..cc0f38c
 +    if (descriptor_type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) {
 +       memcpy(dst, iview->view.storage_descriptor, sizeof(iview->view.storage_descriptor));
 +    } else {
++diff --git a/src/freedreno/vulkan/tu_knl_drm_msm.cc b/src/freedreno/vulkan/tu_knl_drm_msm.cc
++index 84ab61f..87f33d3 100644
++--- a/src/freedreno/vulkan/tu_knl_drm_msm.cc
+++++ b/src/freedreno/vulkan/tu_knl_drm_msm.cc
++@@ -28,6 +28,101 @@
++ #include "tu_queue.h"
++ #include "tu_rmv.h"
++ 
+++/* ios-ib-scan: Bergamota diagnostic. The SpringBoard SMMU fault (FSR 0x402, a translation fault) hits an
+++ * address that is inside the kernel's client VA window (0x80000000-0x100000000) but above every BO the
+++ * process allocated, and every descriptor/UBO/SSBO/bind address is correct (see ios-desc-log). So the bad
+++ * value is either a register write in the command stream or a CPU pointer that leaked into it. This scans
+++ * every IB the queue is about to submit for 64-bit values that look like one of those, and logs the dword
+++ * offset and 16 dwords of context, so the packet can be decoded. /private/var/tmp/tu-ib.log;
+++ * /private/var/tmp/tu-ib.on also logs the (clean) submits. */
+++#include <stdarg.h>
+++#include <stdio.h>
+++#include <string.h>
+++#include <unistd.h>
+++
+++static int
+++ios_ib_on(void)
+++{
+++   static int on;
+++   if (on == 0)
+++      on = access("/private/var/tmp/tu-ib.on", F_OK) == 0 ? 1 : 2;
+++   return on == 1;
+++}
+++
+++static void
+++ios_ib_line(const char *fmt, ...)
+++{
+++   char buf[768], msg[704];
+++   va_list ap;
+++   int n;
+++   va_start(ap, fmt);
+++   vsnprintf(msg, sizeof(msg), fmt, ap);
+++   va_end(ap);
+++   n = snprintf(buf, sizeof(buf), "[%d] %s\n", (int)getpid(), msg);
+++   if (n > 0 && n < (int)sizeof(buf)) {
+++      int fd = open("/private/var/tmp/tu-ib.log", O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+++      if (fd >= 0) {
+++         ssize_t w = write(fd, buf, n);
+++         (void)w;
+++         close(fd);
+++      }
+++   }
+++}
+++
+++#define IOS_IB_VA_LO 0x80000000ull
+++#define IOS_IB_VA_HI 0x82000000ull
+++
+++static unsigned ios_ib_lines, ios_ib_bad, ios_ib_submits;
+++
+++static void
+++ios_ib_scan(uint64_t iova, uint32_t off, const uint32_t *d, uint32_t n)
+++{
+++   ios_ib_submits++;
+++   if (ios_ib_on() && ios_ib_lines < 4000) {
+++      ios_ib_line("SUBMIT iova=%#llx off=%#x dw=%u", (unsigned long long)iova, off, n);
+++      ios_ib_lines++;
+++   }
+++   for (uint32_t i = 0; i + 1 < n; i += 2) {
+++      uint64_t v = d[i] | ((uint64_t)d[i + 1] << 32);
+++      uint32_t lo = d[i], hi = d[i + 1];
+++      bool bad = (hi == 0 && lo >= IOS_IB_VA_HI && lo < 0xff000000u) ||   /* in-window but above any BO */
+++                 (hi == 1 && lo != 0);                                    /* 0x1_xxxxxxxx: a CPU heap pointer */
+++      if (!bad)
+++         continue;
+++      ios_ib_bad++;
+++      if (ios_ib_lines >= 4000)
+++         continue;
+++      ios_ib_lines++;
+++      ios_ib_line("IB-BAD iova=%#llx off=%#x dw=%u val=%#llx align128=%d ctx=%08x %08x %08x %08x %08x %08x %08x %08x",
+++                  (unsigned long long)iova, off, i, (unsigned long long)v,
+++                  (int)((v & 0x7f) == 0),
+++                  i >= 4 ? d[i - 4] : 0, i >= 3 ? d[i - 3] : 0, i >= 2 ? d[i - 2] : 0, i >= 1 ? d[i - 1] : 0,
+++                  d[i], d[i + 1], i + 2 < n ? d[i + 2] : 0, i + 3 < n ? d[i + 3] : 0);
+++   }
+++}
+++
+++static void
+++ios_ib_scan_submit(struct tu_msm_queue_submit *submit)
+++{
+++   unsigned n_cmd =
+++      util_dynarray_num_elements(&submit->commands, struct drm_msm_gem_submit_cmd);
+++
+++   for (unsigned ci = 0; ci < n_cmd; ci++) {
+++      struct drm_msm_gem_submit_cmd *cmd =
+++         util_dynarray_element(&submit->commands, struct drm_msm_gem_submit_cmd, ci);
+++      struct tu_bo **bop =
+++         util_dynarray_element(&submit->command_bos, struct tu_bo *, ci);
+++      struct tu_bo *bo = *bop;
+++
+++      if (!bo || !bo->map || cmd->size == 0 ||
+++          (uint64_t)cmd->submit_offset + cmd->size > bo->size)
+++         continue;
+++      ios_ib_scan(bo->iova + cmd->submit_offset, cmd->submit_offset,
+++                  (const uint32_t *)((const uint8_t *)bo->map + cmd->submit_offset),
+++                  cmd->size / 4);
+++   }
+++}
+++
++ static int
++ tu_drm_get_param(int fd, uint32_t param, uint64_t *value)
++ {
++@@ -1501,6 +1596,8 @@ msm_queue_submit(struct tu_queue *queue, void *_submit,
++          }
++       }
++ 
+++      ios_ib_scan_submit(submit);
+++
++       struct drm_msm_gem_submit req = {
++          .flags = flags,
++          .nr_bos = entry_count ? queue->device->submit_bo_count : 0,
 diff --git a/turnip/build-turnip.sh b/turnip/build-turnip.sh
 index 68f4b48..251ccc2 100755
 --- a/turnip/build-turnip.sh

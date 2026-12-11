@@ -1,0 +1,97 @@
+diff --git a/bsd/dev/sweet_a630.c b/bsd/dev/sweet_a630.c
+--- a/bsd/dev/sweet_a630.c
++++ b/bsd/dev/sweet_a630.c
+@@ -2549,7 +2549,8 @@
+ extern void SweetAdrenoPublish(void);   /* iokit/Kernel/arm/SweetAdreno.cpp */
+ extern uint32_t sweet_gpu_bo_gens(void);
+ extern uint32_t sweet_gpu_bo_count(uint32_t gen);
+-extern bool sweet_gpu_bo_at(uint32_t gen, uint32_t i, uint64_t *iova, uint64_t *size, uint64_t *kva);
++extern bool sweet_gpu_bo_at(uint32_t gen, uint32_t i, uint64_t *iova, uint64_t *size, uint64_t *kva,
++    uint64_t *pa, uint64_t *palen);
+ void sweet_gpu_report(const char *why);
+ 
+ static bool
+@@ -2856,14 +2857,23 @@
+ 		}
+ 		printf("SWEET GPU: %s: submission %u: %u buffers\n", why, gen, nbo);
+ 	for (uint32_t i = 0; i < nbo; i++) {
+-		uint64_t iova, size, kva;
++		uint64_t iova, size, kva, pa, palen;
+ 		uint32_t n;
+ 		const uint32_t *p;
+ 
+-		if (!sweet_gpu_bo_at(gen, i, &iova, &size, &kva)) {
++		if (!sweet_gpu_bo_at(gen, i, &iova, &size, &kva, &pa, &palen)) {
+ 			break;
+ 		}
+ 		buffers++;
++		/* A client that used the buffer's physical address instead of its iova passes a value that is not
++		 * in any command stream (the kernel owns it), so check the buffer's own memory for the FAR. */
++		if (pa != 0 && far >= pa && far < pa + palen) {
++			printf("SWEET GPU: %s:   [%u]BO%u iova %#llx size %#llx: FAR %#llx is its physical address "
++			    "%#llx + %#llx\n", why, gen, i, (unsigned long long)iova,
++			    (unsigned long long)size, (unsigned long long)far, (unsigned long long)pa,
++			    (unsigned long long)(far - pa));
++			hits++;
++		}
+ 		if (kva == 0 || size < 4) {
+ 			skipped += size;
+ 			continue;
+diff --git a/iokit/Kernel/arm/SweetAdreno.cpp b/iokit/Kernel/arm/SweetAdreno.cpp
+--- a/iokit/Kernel/arm/SweetAdreno.cpp
++++ b/iokit/Kernel/arm/SweetAdreno.cpp
+@@ -56,7 +56,8 @@
+ void sweet_gpu_ib_tail(uint64_t iova, const uint32_t *ib, uint32_t size_dw);
+ uint32_t sweet_gpu_bo_gens(void);
+ uint32_t sweet_gpu_bo_count(uint32_t gen);
+-bool sweet_gpu_bo_at(uint32_t gen, uint32_t i, uint64_t *iova, uint64_t *size, uint64_t *kva);
++bool sweet_gpu_bo_at(uint32_t gen, uint32_t i, uint64_t *iova, uint64_t *size, uint64_t *kva,
++    uint64_t *pa, uint64_t *palen);
+ uint32_t sweet_gpu_submit(const uint64_t *ib_iova, const uint32_t *ib_dwords, unsigned count);
+ bool sweet_gpu_fence_done(uint32_t fence);
+ uint32_t sweet_gpu_fence_last(void);
+@@ -88,6 +89,7 @@
+ #define BO_TAB_GEN              2
+ static struct {
+ 	uint64_t iova, size, kva;
++	uint64_t pa, palen;            /* first physical segment: the address a client that forgot the iova would use */
+ } gBoTab[BO_TAB_GEN][BO_TAB];
+ static uint32_t gBoTabCount[BO_TAB_GEN];
+ 
+@@ -104,7 +106,8 @@
+ }
+ 
+ bool
+-sweet_gpu_bo_at(uint32_t gen, uint32_t i, uint64_t *iova, uint64_t *size, uint64_t *kva)
++sweet_gpu_bo_at(uint32_t gen, uint32_t i, uint64_t *iova, uint64_t *size, uint64_t *kva,
++    uint64_t *pa, uint64_t *palen)
+ {
+ 	if (gen >= BO_TAB_GEN || i >= gBoTabCount[gen]) {
+ 		return false;
+@@ -112,6 +115,8 @@
+ 	*iova = gBoTab[gen][i].iova;
+ 	*size = gBoTab[gen][i].size;
+ 	*kva = gBoTab[gen][i].kva;
++	*pa = gBoTab[gen][i].pa;
++	*palen = gBoTab[gen][i].palen;
+ 	return true;
+ }
+ 
+@@ -791,12 +796,16 @@
+ 	}
+ 	gBoTabCount[0] = 0;
+ 	for (uint32_t i = 0; i < r->nr_bos; i++) {
+-		if (objs[i]->kva == NULL || objs[i]->size == 0 || gBoTabCount[0] >= BO_TAB) {
++		IOByteCount palen = 0;
++		if (objs[i]->size == 0 || gBoTabCount[0] >= BO_TAB) {
+ 			continue;
+ 		}
+ 		gBoTab[0][gBoTabCount[0]].iova = objs[i]->iova;
+ 		gBoTab[0][gBoTabCount[0]].size = objs[i]->size;
+ 		gBoTab[0][gBoTabCount[0]].kva = (uint64_t)(uintptr_t)objs[i]->kva;
++		gBoTab[0][gBoTabCount[0]].pa = objs[i]->md != NULL ?
++		    (uint64_t)objs[i]->md->getPhysicalSegment(0, &palen, kIOMemoryMapperNone) : 0;
++		gBoTab[0][gBoTabCount[0]].palen = palen;
+ 		gBoTabCount[0]++;
+ 	}
+ 	{

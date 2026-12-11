@@ -1,0 +1,68 @@
+diff --git a/bsd/dev/sweet_a630.c b/bsd/dev/sweet_a630.c
+--- a/bsd/dev/sweet_a630.c
++++ b/bsd/dev/sweet_a630.c
+@@ -2827,6 +2827,56 @@
+ }
+ 
+ /*
++ * Is the fault address a physical page that is mapped into the client address space? A client that used a buffer's
++ * physical address where the iova belonged (getPhysicalSegment instead of the handle it was given) produces
++ * exactly that: an address outside [GVM_BASE, gvm_hi), still a page of some buffer's memory. The client tables
++ * hold a few thousand entries at most, so walk them and name the iova that maps that physical page; with the
++ * offset inside the page, that is the iova the client should have passed.
++ */
++static void
++sweet_gpu_va_physical(uint64_t far)
++{
++	uint64_t page = far & ~0xfffull, end = gvm_hi ? gvm_hi : GVM_BASE, found = 0, found_pa = 0;
++	unsigned mapped = 0;
++
++	if (page == 0) {
++		return;
++	}
++	if (end > GVM_END) {
++		end = GVM_END;
++	}
++	for (uint64_t iova = GVM_BASE; iova < end; iova += 0x1000) {
++		volatile uint64_t *slot = gvm_slot(iova, false);
++		uint64_t pte;
++
++		if (slot == NULL) {
++			/* No table for this 2 MiB region: skip the rest of it. */
++			iova = (iova & ~0x1fffffull) + 0x200000 - 0x1000;
++			continue;
++		}
++		if ((pte = *slot) == 0) {
++			continue;
++		}
++		mapped++;
++		if ((pte & PA_MASK) == page) {
++			found = iova;
++			found_pa = pte & PA_MASK;
++			break;
++		}
++	}
++	if (found) {
++		printf("SWEET GPU: VA: FAR page %#llx IS physical page %#llx, mapped at iova %#llx: the client passed "
++		    "a physical address; iova %#llx (+%#llx) is what the GPU can read\n",
++		    (unsigned long long)page, (unsigned long long)found_pa, (unsigned long long)found,
++		    (unsigned long long)(found + (far & 0xfffull)), (unsigned long long)(far & 0xfffull));
++	} else {
++		printf("SWEET GPU: VA: FAR page %#llx is not the physical page of any of the %u pages mapped in "
++		    "[%#llx, %#llx)\n", (unsigned long long)page, mapped, (unsigned long long)GVM_BASE,
++		    (unsigned long long)end);
++	}
++}
++
++/*
+  * Where the fault address appears in the buffers of the last submission (Bergamota diagnosis). IB1 never holds it
+  * and no register does either, so the remaining possibilities are that some buffer does (a descriptor, a
+  * draw-state packet, a 64-bit pointer the client wrote) or that it is assembled at run time from state. Search
+@@ -2934,6 +2984,7 @@
+ 	printf("SWEET GPU: SMMU CB%u FAULT: FSR %#x FAR %#x%08x FSYNR0 %#x\n", CP_CB, fsr,
+ 	    far_hi, far_lo, gpu_rd(b, SMMU_CB_FSYNR0));
+ 	sweet_gpu_va_probe(((uint64_t)far_hi << 32) | far_lo);
++	sweet_gpu_va_physical(((uint64_t)far_hi << 32) | far_lo);
+ 	sweet_gpu_bo_search("GPU FAULT (SMMU)", ((uint64_t)far_hi << 32) | far_lo);
+ 	gpu_wr(b, SMMU_CB_FSR, fsr);
+ 	if (!a630_dev.lost) {

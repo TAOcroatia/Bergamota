@@ -1,0 +1,115 @@
+diff --git a/bsd/dev/sweet_a630.c b/bsd/dev/sweet_a630.c
+index 080703b..3b8763b 100644
+--- a/bsd/dev/sweet_a630.c
++++ b/bsd/dev/sweet_a630.c
+@@ -3044,6 +3044,102 @@ sweet_gpu_a2d_probe(uint64_t far)
+ 	a2d_place("dst flag", dflag, dflagpitch, 0, far);
+ }
+ 
++/*
++ * The fault address itself is never in the submitted buffers (1133-1138), which is what a leaked *base* address
++ * looks like: the GPU computes the faulting address from that base plus a row/pitch/offset, so a scan for the FAR
++ * finds nothing. What a leak does leave behind is the base, and a base that is a CPU pointer is outside the GPU
++ * window in a way no arithmetic can hide: a GPU address is in [0x80000000, 0x100000000), while a 64-bit value in
++ * [0x100000000, 0x8000000000) is the arm64 user address space (heap, IOKit mappings, shared cache), i.e. a host
++ * pointer. Note 0x1_7ab7b880 (the shape of every 64-bit FAR on record) has its low half *below* the window, so the
++ * older "hi == 1 && lo >= 0x80000000" rule missed exactly these.
++ */
++static bool
++sweet_gpu_user_pointer(uint64_t v)
++{
++	return v >= 0x100000000ull && v < 0x8000000000ull;
++}
++
++void sweet_gpu_ptr_search(const char *why);
++void
++sweet_gpu_ptr_search(const char *why)
++{
++	unsigned ib_hits = 0, bo_hits = 0, bo_buffers = 0, bo_searched = 0;
++	uint64_t total = 0;
++
++	if (g_last_ib.count != 0) {
++		uint32_t i = g_last_ib.from_dw;
++		printf("SWEET GPU: %s: searching IB1 %#llx (%u dw) for user-space pointers (4 GiB-512 GiB)\n", why,
++		    (unsigned long long)g_last_ib.iova, g_last_ib.size_dw);
++		while (i < g_last_ib.size_dw && ib_hits < 8) {
++			uint32_t h = g_last_ib.d[i - g_last_ib.from_dw];
++			uint32_t type = h >> 28, cnt, reg = 0;
++			if (type == 7) {
++				cnt = h & 0x3fff;
++			} else if (type == 4) {
++				cnt = h & 0x7f;
++				reg = (h >> 8) & 0x7ffff;
++			} else {
++				i++;
++				continue;
++			}
++			if (cnt > g_last_ib.size_dw - i - 1) {
++				cnt = g_last_ib.size_dw - i - 1;
++			}
++			for (uint32_t k = 1; k <= cnt && ib_hits < 8; k++) {
++				uint32_t lo = g_last_ib.d[i + k - g_last_ib.from_dw];
++				uint32_t hi = k < cnt ? g_last_ib.d[i + k + 1 - g_last_ib.from_dw] : 0;
++				uint64_t v = ((uint64_t)hi << 32) | lo;
++				if (!sweet_gpu_user_pointer(v)) {
++					continue;
++				}
++				printf("SWEET GPU: %s: IB1+%#05x: %08x %s %s%#x (%u dw), dword +%u = %#llx\n", why, i, h,
++				    type == 7 ? "type7" : "type4", type == 4 ? "reg " : "op ",
++				    type == 4 ? reg : ((h >> 16) & 0x7f), cnt, k, (unsigned long long)v);
++				ib_hits++;
++			}
++			i += 1 + cnt;
++		}
++		if (ib_hits == 0) {
++			printf("SWEET GPU: %s: no user-space pointer in the kept IB1\n", why);
++		}
++	}
++	for (uint32_t gen = 0; gen < sweet_gpu_bo_gens() && bo_hits < 12; gen++) {
++		uint32_t nbo = sweet_gpu_bo_count(gen);
++		for (uint32_t i = 0; i < nbo && bo_hits < 12; i++) {
++			uint64_t iova, size, kva, pa, palen;
++			uint32_t n;
++			const uint32_t *p;
++
++			if (!sweet_gpu_bo_at(gen, i, &iova, &size, &kva, &pa, &palen)) {
++				break;
++			}
++			bo_buffers++;
++			if (kva == 0 || size < 8) {
++				continue;
++			}
++			n = (uint32_t)((size < BO_SCAN_PER_BO ? size : BO_SCAN_PER_BO) / 4);
++			if (total + (uint64_t)n * 4 > BO_SCAN_TOTAL) {
++				continue;
++			}
++			p = (const uint32_t *)(uintptr_t)kva;
++			total += (uint64_t)n * 4;
++			bo_searched++;
++			for (uint32_t j = 0; j + 1 < n && bo_hits < 12; j++) {
++				uint64_t v = ((uint64_t)p[j + 1] << 32) | p[j];
++				if (!sweet_gpu_user_pointer(v)) {
++					continue;
++				}
++				printf("SWEET GPU: %s:   [%u]BO%u iova %#llx size %#llx dw %u = %#llx (%08x %08x %08x)\n", why,
++				    gen, i, (unsigned long long)iova, (unsigned long long)size, j,
++				    (unsigned long long)v, j ? p[j - 1] : 0, p[j], p[j + 1]);
++				bo_hits++;
++			}
++		}
++	}
++	printf("SWEET GPU: %s: user-pointer scan: %u IB1 hits, %u hits in %u of %u buffers (%llu KiB)\n", why,
++	    ib_hits, bo_hits, bo_searched, bo_buffers, (unsigned long long)(total >> 10));
++}
++
+ /*
+  * A translation fault of the CP's context bank 1 (FSR fault bits; bit 10 is a status bit that read 0x400 from
+  * boot on hardware and is ignored). Logs it, clears it, and declares the GPU lost: the CP is wedged on the faulting
+@@ -3071,6 +3167,7 @@ sweet_gpu_check_fault(void)
+ 	sweet_gpu_va_probe(((uint64_t)far_hi << 32) | far_lo);
+ 	sweet_gpu_va_physical(((uint64_t)far_hi << 32) | far_lo);
+ 	sweet_gpu_bo_search("GPU FAULT (SMMU)", ((uint64_t)far_hi << 32) | far_lo);
++	sweet_gpu_ptr_search("GPU FAULT (SMMU)");
+ 	gpu_wr(b, SMMU_CB_FSR, fsr);
+ 	if (!a630_dev.lost) {
+ 		a630_dev.hangs++;

@@ -142,19 +142,26 @@ diff --git a/iokit/Kernel/arm/SweetAdreno.cpp b/iokit/Kernel/arm/SweetAdreno.cpp
  static IOLock *gClientsLock;           /* only the pid list below; the device lock is sweet_gpu_lock() */
  static struct {
  	int32_t pid;
-@@ -740,6 +772,16 @@
+@@ -740,6 +772,23 @@
  			goto unlock;
  		}
  	}
-+	gBoTabCount = 0;
-+	for (uint32_t i = 0; i < r->nr_bos; i++) {
-+		if (objs[i]->kva == NULL || objs[i]->size == 0 || gBoTabCount >= BO_TAB) {
-+			continue;
++	/* Describe the submission the CP is *executing*: while an older one is still in flight, keep its table, because
++	 * that is the one a fault will name (any client may submit the draw that faults). */
++	{
++		uint32_t last = sweet_gpu_fence_last();
++		if (gBoTabCount == 0 || last == 0 || sweet_gpu_fence_done(last)) {
++			gBoTabCount = 0;
++			for (uint32_t i = 0; i < r->nr_bos; i++) {
++				if (objs[i]->kva == NULL || objs[i]->size == 0 || gBoTabCount >= BO_TAB) {
++					continue;
++				}
++				gBoTab[gBoTabCount].iova = objs[i]->iova;
++				gBoTab[gBoTabCount].size = objs[i]->size;
++				gBoTab[gBoTabCount].kva = (uint64_t)(uintptr_t)objs[i]->kva;
++				gBoTabCount++;
++			}
 +		}
-+		gBoTab[gBoTabCount].iova = objs[i]->iova;
-+		gBoTab[gBoTabCount].size = objs[i]->size;
-+		gBoTab[gBoTabCount].kva = (uint64_t)(uintptr_t)objs[i]->kva;
-+		gBoTabCount++;
 +	}
  	{
  		uint32_t at = 0;

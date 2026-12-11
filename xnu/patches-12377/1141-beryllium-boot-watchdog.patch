@@ -89,10 +89,18 @@ index 8228f52..f5ebd5f 100644
  		}
  		mode = SR_BOOTLOADER;
 diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
-index a627530..6222f40 100644
+index a627530..94c09fa 100644
 --- a/bsd/dev/sweet_ufs.c
 +++ b/bsd/dev/sweet_ufs.c
-@@ -1153,6 +1153,7 @@ sweet_ufs_init(void)
+@@ -69,6 +69,7 @@ static void sweet_ufs_syncer_start(void);
+ extern void sweet_sample_start(void);
+ extern void sweet_keys_init(void);
+ extern void sweet_reboot_init(void);
++extern void sweet_wdt_init(void);
+ extern void sweet_touch_init(void);
+ extern void beryllium_wlan_init(void);
+ extern void sweet80211_init(void);
+@@ -1153,6 +1154,7 @@ sweet_ufs_init(void)
  	sweet_charger_start();
  	sweet_keys_init();
  	sweet_reboot_init();	/* beryllium: PS_HOLD reset + reboot reason, SWEET REBOOT: */
@@ -102,10 +110,10 @@ index a627530..6222f40 100644
  	sweet_a630_probe();	/* sweetgpu=N, beryllium only, off by default */
 diff --git a/bsd/dev/sweet_wdt.c b/bsd/dev/sweet_wdt.c
 new file mode 100644
-index 0000000..9f90048
+index 0000000..5fd0567
 --- /dev/null
 +++ b/bsd/dev/sweet_wdt.c
-@@ -0,0 +1,175 @@
+@@ -0,0 +1,176 @@
 +/*
 + * SWEET boot watchdog (beryllium): reset the SoC if userspace never comes up.
 + *
@@ -143,6 +151,7 @@ index 0000000..9f90048
 +#include <sys/sysctl.h>
 +#include <sys/errno.h>
 +#include <kern/thread.h>
++#include <kern/sched_prim.h>
 +#include <pexpert/pexpert.h>
 +
 +extern int hz;

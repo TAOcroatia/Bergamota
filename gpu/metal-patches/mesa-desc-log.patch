@@ -1,6 +1,6 @@
 diff --git a/patches/mesa-26.2/ios-desc-log.patch b/patches/mesa-26.2/ios-desc-log.patch
 new file mode 100644
-index 0000000..5f767f3
+index 0000000..09d8498
 --- /dev/null
 +++ b/patches/mesa-26.2/ios-desc-log.patch
 @@ -0,0 +1,394 @@
@@ -237,7 +237,7 @@ index 0000000..5f767f3
 +       memcpy(dst, iview->view.storage_descriptor, sizeof(iview->view.storage_descriptor));
 +    } else {
 +diff --git a/src/freedreno/vulkan/tu_knl_drm_msm.cc b/src/freedreno/vulkan/tu_knl_drm_msm.cc
-+index 84ab61f..d4566f8 100644
++index 84ab61f..18a92d8 100644
 +--- a/src/freedreno/vulkan/tu_knl_drm_msm.cc
 ++++ b/src/freedreno/vulkan/tu_knl_drm_msm.cc
 +@@ -28,6 +28,147 @@
@@ -298,22 +298,22 @@ index 0000000..5f767f3
 ++      ios_ib_line("SUBMIT iova=%#llx off=%#x dw=%u", (unsigned long long)iova, off, n);
 ++      ios_ib_lines++;
 ++   }
-++   for (uint32_t i = 0; i + 1 < n; i += 2) {
-++      uint64_t v = d[i] | ((uint64_t)d[i + 1] << 32);
-++      uint32_t lo = d[i], hi = d[i + 1];
-++      bool bad = (hi == 0 && lo >= IOS_IB_VA_HI && lo < 0xff000000u) ||   /* in-window but above any BO */
-++                 (hi == 1 && lo != 0);                                    /* 0x1_xxxxxxxx: a CPU heap pointer */
+++   /* Every dword, not every other one: type-7 packets have odd sizes (a 1-dword header plus an arbitrary
+++    * payload), so a parameter such as a base address lands on either parity. */
+++   for (uint32_t i = 0; i < n; i++) {
+++      uint32_t lo = d[i], hi = i + 1 < n ? d[i + 1] : 0;
+++      bool bad = ((lo & 0x7f) == 0 && lo >= IOS_IB_VA_HI && lo < 0xff000000u) ||  /* in-window, above any BO */
+++                 (hi == 1 && lo != 0);                                          /* 0x1_xxxxxxxx: CPU pointer */
 ++      if (!bad)
 ++         continue;
 ++      ios_ib_bad++;
 ++      if (ios_ib_lines >= 4000)
 ++         continue;
 ++      ios_ib_lines++;
-++      ios_ib_line("IB-BAD iova=%#llx off=%#x dw=%u val=%#llx align128=%d ctx=%08x %08x %08x %08x %08x %08x %08x %08x",
-++                  (unsigned long long)iova, off, i, (unsigned long long)v,
-++                  (int)((v & 0x7f) == 0),
+++      ios_ib_line("IB-BAD iova=%#llx off=%#x dw=%u lo=%#x hi=%#x align128=%d ctx=%08x %08x %08x %08x %08x %08x %08x %08x",
+++                  (unsigned long long)iova, off, i, lo, hi, (int)((lo & 0x7f) == 0),
 ++                  i >= 4 ? d[i - 4] : 0, i >= 3 ? d[i - 3] : 0, i >= 2 ? d[i - 2] : 0, i >= 1 ? d[i - 1] : 0,
-++                  d[i], d[i + 1], i + 2 < n ? d[i + 2] : 0, i + 3 < n ? d[i + 3] : 0);
+++                  lo, hi, i + 2 < n ? d[i + 2] : 0, i + 3 < n ? d[i + 3] : 0);
 ++   }
 ++}
 ++
@@ -368,8 +368,8 @@ index 0000000..5f767f3
 ++         continue;
 ++      const uint32_t *d = (const uint32_t *)bo->map;
 ++      uint32_t n = (uint32_t)(bo->size / 4);
-++      for (uint32_t i = 0; i + 1 < n; i += 2) {
-++         uint32_t lo = d[i], hi = d[i + 1];
+++      for (uint32_t i = 0; i < n; i++) {
+++         uint32_t lo = d[i], hi = i + 1 < n ? d[i + 1] : 0;
 ++         if (hi != 0 || (lo & 0x7f) != 0 || lo < IOS_IB_VA_HI || lo >= 0xff000000u)
 ++            continue;
 ++         ios_ib_bad++;

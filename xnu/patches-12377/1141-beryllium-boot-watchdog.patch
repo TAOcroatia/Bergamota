@@ -1,0 +1,305 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 1b3074c..4544a1c 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -110,6 +110,7 @@ bsd/dev/sweet_touch.c			standard
+ bsd/dev/sweet_rpmh.c			standard
+ bsd/dev/sweet_spmi.c			standard
+ bsd/dev/sweet_reboot.c			standard
++bsd/dev/sweet_wdt.c			standard
+ bsd/dev/sweet_usb.c			standard
+ bsd/dev/sweet_cpufreq.c			standard
+ bsd/dev/sweet_charger.c			standard
+diff --git a/bsd/dev/sweet_reboot.c b/bsd/dev/sweet_reboot.c
+index 8228f52..f5ebd5f 100644
+--- a/bsd/dev/sweet_reboot.c
++++ b/bsd/dev/sweet_reboot.c
+@@ -30,8 +30,9 @@
+  * kern.sweet_reboot_mode (string; "fastboot" is accepted for "bootloader").
+  *
+  * Panic: unchanged (no reset, the screen/log stays) unless the boot-arg is
+- * sweetreboot=bootloader; then a panic also resets into fastboot (unattended
+- * tests). The sysctl does not affect panics.
++ * sweetreboot=bootloader or the boot watchdog is configured (sweetwd=); then a
++ * panic also resets into fastboot (unattended tests). The sysctl does not
++ * affect panics.
+  *
+  * Reset time may be non-preemptible (halt_all_cpus, panic): everything is
+  * mapped by sweet_reboot_init() and the SPMI helpers run lock-less there.
+@@ -50,6 +51,7 @@
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern void delay(int usec);
+ extern int sweet_ufs_flush_final(void);      /* bsd/dev/sweet_ufs.c: SYNCHRONIZE CACHE (patch 0221) */
++extern bool sweet_wdt_configured(void);      /* bsd/dev/sweet_wdt.c: armed boot watchdog (panics reset too) */
+ 
+ #define SR_PSHOLD_PA     0x0c264000u
+ #define SR_IMEM_PA       0x146bf000u
+@@ -99,6 +101,23 @@ sr_parse(const char *s)
+ 	return -1;
+ }
+ 
++/*
++ * Select the mode of the next reset from kernel code (sweet_wdt.c) or the sysctl.
++ * Returns EINVAL for an unknown name, 0 when the mode was taken.
++ */
++int
++sweet_reboot_select(const char *name)
++{
++	int mode = sr_parse(name);
++
++	if (mode < 0) {
++		return EINVAL;
++	}
++	sr_override = mode;
++	printf("SWEET REBOOT: next reboot mode set to %s\n", sr_name(mode));
++	return 0;
++}
++
+ static int
+ sr_sysctl SYSCTL_HANDLER_ARGS
+ {
+@@ -116,13 +135,7 @@ sr_sysctl SYSCTL_HANDLER_ARGS
+ 	while (n && (buf[n - 1] == '\n' || buf[n - 1] == ' ')) {
+ 		buf[--n] = 0;
+ 	}
+-	int mode = sr_parse(buf);
+-	if (mode < 0) {
+-		return EINVAL;
+-	}
+-	sr_override = mode;
+-	printf("SWEET REBOOT: next reboot mode set to %s (sysctl)\n", sr_name(mode));
+-	return 0;
++	return sweet_reboot_select(buf);
+ }
+ 
+ SYSCTL_PROC(_kern, OID_AUTO, sweet_reboot_mode,
+@@ -224,8 +237,12 @@ sweet_reboot_restart(int panic_restart)
+ 		return -1;
+ 	}
+ 	if (panic_restart || sr_in_panic) {
+-		/* Panics keep their old behaviour (stay up) unless asked for fastboot. */
+-		if (sr_bootarg != SR_BOOTLOADER) {
++		/*
++		 * Panics stay up (the screen and the log remain readable) unless fastboot was asked
++		 * for, or an unattended run armed the boot watchdog: then a panic also resets, so the
++		 * phone is never left showing a panic screen with no way in.
++		 */
++		if (sr_bootarg != SR_BOOTLOADER && !sweet_wdt_configured()) {
+ 			return -1;
+ 		}
+ 		mode = SR_BOOTLOADER;
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index a627530..6222f40 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -1153,6 +1153,7 @@ sweet_ufs_init(void)
+ 	sweet_charger_start();
+ 	sweet_keys_init();
+ 	sweet_reboot_init();	/* beryllium: PS_HOLD reset + reboot reason, SWEET REBOOT: */
++	sweet_wdt_init();	/* beryllium: boot watchdog (sweetwd=), SWEET WDT: */
+ 	sweet_touch_init();
+ 	sweet_usb_probe();
+ 	sweet_a630_probe();	/* sweetgpu=N, beryllium only, off by default */
+diff --git a/bsd/dev/sweet_wdt.c b/bsd/dev/sweet_wdt.c
+new file mode 100644
+index 0000000..9f90048
+--- /dev/null
++++ b/bsd/dev/sweet_wdt.c
+@@ -0,0 +1,175 @@
++/*
++ * SWEET boot watchdog (beryllium): reset the SoC if userspace never comes up.
++ *
++ * The board has no Apple watchdog and iokit/Kernel/arm/SweetWatchdog.cpp only
++ * accepts watchdogd's calls, so a boot that hangs after the kernel starts
++ * stays hung until someone holds the power button. A temporary fastboot image
++ * makes that expensive: the phone sits wedged, the panel shows the last frame
++ * and nothing answers on USB.
++ *
++ * This watchdog arms itself at boot (boot-arg sweetwd=<seconds>, default off)
++ * and resets the SoC through the existing PS_HOLD path (sweet_reboot.c) with
++ * the reboot reason set to bootloader, so a hung boot lands in fastboot (or,
++ * when the boot partition holds TWRP, in TWRP) instead of staying stuck.
++ *
++ * The check-in that disarms it is watchdogd's first IOWatchdog user client
++ * call (SweetWatchdog.cpp): by then launchd, the IOKit registry and the
++ * kext loading path all work, which is the part a bring-up hang breaks.
++ * A root sysctl re-arms or disarms it at run time:
++ *
++ *   sysctl kern.sweet_wd            -> seconds left (0 = disarmed)
++ *   sysctl -w kern.sweet_wd=120     -> arm for 120 s from now
++ *   sysctl -w kern.sweet_wd=0       -> disarm
++ *
++ * Boot args:
++ *   sweetwd=<secs>        arm at boot (0 or absent = off)
++ *   sweetwdmode=<mode>    bootloader (default) | recovery | normal
++ *
++ * While sweetwd is configured a panic also resets into the same mode
++ * (sweet_reboot.c), so an unattended run never leaves the phone showing a
++ * panic screen.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/sysctl.h>
++#include <sys/errno.h>
++#include <kern/thread.h>
++#include <pexpert/pexpert.h>
++
++extern int hz;
++extern int sweet_reboot_select(const char *mode);
++extern int sweet_reboot_restart(int panic_restart);
++
++#define SWD_MAX_SECS 86400u
++
++static volatile uint32_t swd_remaining;     /* seconds left; 0 = disarmed */
++static bool swd_configured;                 /* armed at least once (panic mode flag) */
++static uint32_t swd_secs;                   /* what the last arm asked for */
++static char swd_mode[16] = "bootloader";
++
++bool sweet_wdt_configured(void);
++void sweet_wdt_kick(const char *who);
++void sweet_wdt_init(void);
++
++static void
++swd_arm(uint32_t secs, const char *why)
++{
++	if (secs > SWD_MAX_SECS) {
++		secs = SWD_MAX_SECS;
++	}
++	swd_secs = secs;
++	swd_configured = true;
++	swd_remaining = secs;
++	printf("SWEET WDT: armed %u s (%s), a hang resets to %s\n", secs, why, swd_mode);
++}
++
++/* watchdogd is up: the boot got as far as a working user client. */
++void
++sweet_wdt_kick(const char *who)
++{
++	uint32_t rem = swd_remaining;
++
++	if (!swd_configured || rem == 0) {
++		return;
++	}
++	swd_remaining = 0;
++	printf("SWEET WDT: check-in by %s with %u s left, disarmed\n", who, rem);
++}
++
++bool
++sweet_wdt_configured(void)
++{
++	return swd_configured;
++}
++
++static void
++swd_thread(void *arg, wait_result_t wr)
++{
++	static int chan;
++	(void)arg;
++	(void)wr;
++	for (;;) {
++		uint32_t rem = swd_remaining;
++		if (rem == 0) {
++			(void)tsleep(&chan, PZERO, "sweetwd", 10 * hz);
++			continue;
++		}
++		(void)tsleep(&chan, PZERO, "sweetwd", hz);
++		rem = swd_remaining;
++		if (rem == 0) {
++			continue;               /* a check-in landed during this second */
++		}
++		if (rem > 1) {
++			swd_remaining = rem - 1;
++			continue;
++		}
++		swd_remaining = 0;
++		printf("SWEET WDT: userspace did not check in within %u s, resetting to %s\n", swd_secs,
++		    swd_mode);
++		if (sweet_reboot_select(swd_mode) == 0) {
++			(void)sweet_reboot_restart(0);
++		}
++		/* sweet_reboot_restart only returns when nothing reset the board. */
++		printf("SWEET WDT: the reset path returned; watchdog stopped\n");
++		(void)thread_terminate(current_thread());
++		thread_block(THREAD_CONTINUE_NULL);
++	}
++}
++
++static int
++swd_sysctl SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2)
++	int value = (int)swd_remaining;
++	int error = sysctl_handle_int(oidp, &value, 0, req);
++
++	if (error != 0 || req->newptr == NULL) {
++		return error;
++	}
++	if (value < 0) {
++		return EINVAL;
++	}
++	if (value == 0) {
++		if (swd_remaining != 0) {
++			printf("SWEET WDT: disarmed by sysctl\n");
++		}
++		swd_remaining = 0;
++		return 0;
++	}
++	swd_arm((uint32_t)value, "sysctl");
++	return 0;
++}
++
++SYSCTL_PROC(_kern, OID_AUTO, sweet_wd,
++    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, swd_sysctl, "I",
++    "Boot watchdog: seconds left (0 = off); write seconds to arm, 0 to disarm");
++
++void
++sweet_wdt_init(void)
++{
++	int secs = 0;
++	char mode[16] = "";
++	thread_t thread;
++
++	if (PE_parse_boot_argn("sweetwd", &secs, sizeof(secs)) && secs > 0) {
++		if (PE_parse_boot_argn("sweetwdmode", mode, sizeof(mode)) && mode[0] != 0 &&
++		    strcmp(mode, "bootloader") != 0 && strcmp(mode, "recovery") != 0 &&
++		    strcmp(mode, "normal") != 0) {
++			printf("SWEET WDT: unknown sweetwdmode=%s, keeping bootloader\n", mode);
++		} else if (mode[0] != 0) {
++			strlcpy(swd_mode, mode, sizeof(swd_mode));
++		}
++	}
++	if (kernel_thread_start((thread_continue_t)swd_thread, NULL, &thread) != KERN_SUCCESS) {
++		printf("SWEET WDT: kernel_thread_start failed, no boot watchdog\n");
++		return;
++	}
++	thread_deallocate(thread);
++	if (secs > 0) {
++		swd_arm((uint32_t)secs, "boot-arg sweetwd");
++	} else {
++		printf("SWEET WDT: off (boot-arg sweetwd=<secs>, mode %s)\n", swd_mode);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/iokit/Kernel/arm/SweetWatchdog.cpp b/iokit/Kernel/arm/SweetWatchdog.cpp
+index 8f53742..f0080bc 100644
+--- a/iokit/Kernel/arm/SweetWatchdog.cpp
++++ b/iokit/Kernel/arm/SweetWatchdog.cpp
+@@ -72,6 +72,8 @@ IOWatchdogUserClient::clientClose(void)
+ 	return kIOReturnSuccess;
+ }
+ 
++extern "C" void sweet_wdt_kick(const char *who);    /* bsd/dev/sweet_wdt.c: userspace reached IOKit */
++
+ static uint64_t sweet_wdt_logged;       /* selectors already logged (< 64) */
+ 
+ IOReturn
+@@ -79,6 +81,8 @@ IOWatchdogUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
+     __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target,
+     __unused void *reference)
+ {
++	/* watchdogd starts with launchd: a boot watchdog is satisfied here (sweet_wdt.c). */
++	sweet_wdt_kick("watchdogd");
+ 	for (uint32_t i = 0; i < args->scalarOutputCount; i++) {
+ 		args->scalarOutput[i] = 0;
+ 	}

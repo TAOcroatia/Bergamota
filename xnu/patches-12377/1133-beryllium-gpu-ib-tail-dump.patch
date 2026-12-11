@@ -1,17 +1,18 @@
 diff --git a/bsd/dev/sweet_a630.c b/bsd/dev/sweet_a630.c
+index d6d5031..436acee 100644
 --- a/bsd/dev/sweet_a630.c
 +++ b/bsd/dev/sweet_a630.c
-@@ -2530,6 +2530,90 @@ sweet_gpu_fence_done(uint32_t fence)
+@@ -2848,6 +2848,116 @@ sweet_gpu_fence_done(uint32_t fence)
  	return (int32_t)(v - fence) >= 0;
  }
  
 +/*
 + * The faulting command stream (Bergamota diagnosis): the SMMU FAR names an address that is above every BO of
-+ * the process and matches no address-bearing register, so the value must be assembled inside a packet (a
-+ * 64-bit address the CP loaded, a relocation the client wrote, or base + index*stride from a bad field). The
-+ * CP wedges inside the first indirect buffer, and CP_IB1_REM_SIZE says how much of it was left, so keep the
-+ * tail of every IB1 as it is submitted (post-relocation: the bytes the CP fetched) and print the dwords
-+ * around the position the CP stopped at, next to the SMMU fault.
++ * the process and matches no address-bearing register (they read back stale junk), so the value must be
++ * assembled inside a packet: a 64-bit address the packet loaded, a relocation the client wrote, or
++ * base + index*stride from a bad field. The CP wedges inside the first indirect buffer and CP_IB1_REM_SIZE
++ * says how much of it was left, so keep the tail of every IB1 as submitted (after relocations: the bytes the
++ * CP fetched) and print the dwords around the position the CP stopped at, next to the SMMU fault.
 + */
 +#define LAST_IB_DW 512
 +static struct {
@@ -38,23 +39,50 @@ diff --git a/bsd/dev/sweet_a630.c b/bsd/dev/sweet_a630.c
 +	}
 +}
 +
-+static void
-+sweet_gpu_ib_tail_print(const char *why, uint64_t iova, uint32_t rem)
++static const char *
++sweet_pm4_name(uint32_t h)
 +{
-+	uint32_t lo, hi, pos;
++	uint32_t t = h >> 28;
++
++	if (t == 7) {
++		switch ((h >> 16) & 0x7f) {
++		case 0x10: return "CP_NOP";
++		case 0x12: return "CP_WAIT_MEM_WRITES";
++		case 0x26: return "CP_WAIT_FOR_IDLE";
++		case 0x32: return "CP_LOAD_STATE6_GEOM";
++		case 0x34: return "CP_LOAD_STATE6_FRAG";
++		case 0x36: return "CP_LOAD_STATE6";
++		case 0x3d: return "CP_MEM_WRITE";
++		case 0x3e: return "CP_REG_TO_MEM";
++		case 0x3f: return "CP_INDIRECT_BUFFER";
++		case 0x43: return "CP_SET_DRAW_STATE";
++		case 0x46: return "CP_EVENT_WRITE";
++		case 0x47: return "CP_COND_REG_EXEC";
++		case 0x52: return "CP_WAIT_REG_EQ";
++		case 0x53: return "CP_WAIT_REG_GTE";
++		case 0x65: return "CP_SET_MARKER";
++		case 0x73: return "CP_WAIT_TWO_REGS";
++		default:   return "type7";
++		}
++	}
++	if (t == 4) {
++		return "type4-reg-write";
++	}
++	return "unknown";
++}
++
++static void
++sweet_gpu_ib_tail_print(const char *why, uint32_t rem)
++{
++	uint32_t pos, lo, hi;
 +
 +	if (g_last_ib.count == 0) {
 +		return;
 +	}
-+	if (iova != g_last_ib.iova) {
-+		printf("SWEET GPU: %s: last IB was %#llx (%u dw, saved %u..%u), CP faulted in %#llx\n", why,
-+		    (unsigned long long)g_last_ib.iova, g_last_ib.size_dw, g_last_ib.from_dw,
-+		    g_last_ib.from_dw + g_last_ib.count, (unsigned long long)iova);
-+		return;
-+	}
++	/* CP_IB1_REM_SIZE counts dwords left, so where it stopped is size - rem */
 +	pos = g_last_ib.size_dw > rem ? g_last_ib.size_dw - rem : 0;
-+	lo = pos > 24 ? pos - 24 : 0;
-+	hi = pos + 24;
++	lo = pos > 32 ? pos - 32 : 0;
++	hi = pos + 32;
 +	if (hi > g_last_ib.size_dw) {
 +		hi = g_last_ib.size_dw;
 +	}
@@ -64,24 +92,23 @@ diff --git a/bsd/dev/sweet_a630.c b/bsd/dev/sweet_a630.c
 +	lo &= ~3u;
 +	hi &= ~3u;
 +	printf("SWEET GPU: %s: IB1 %#llx %u dw, CP stopped at dword %u (rem %u), saved from %u, showing %u..%u\n",
-+	    why, (unsigned long long)iova, g_last_ib.size_dw, pos, rem, g_last_ib.from_dw, lo, hi);
++	    why, (unsigned long long)g_last_ib.iova, g_last_ib.size_dw, pos, rem, g_last_ib.from_dw,
++	    lo, hi);
 +	for (uint32_t i = lo; i + 4 <= hi; i += 4) {
 +		const uint32_t *d = &g_last_ib.d[i - g_last_ib.from_dw];
 +		printf("SWEET GPU: %s: IB1+%#05x: %08x %08x %08x %08x%s\n", why, i, d[0], d[1], d[2], d[3],
 +		    (i <= pos && pos < i + 4) ? "  <- CP" : "");
 +	}
-+	if (pos + 1 < g_last_ib.size_dw && pos >= g_last_ib.from_dw) {
-+		/* Packet headers are 4-byte aligned; the CP was inside (or just after) the one at pos. Walk back to
-+		 * the nearest type-7/type-4 header so the packet that faulted can be decoded from a6xx.xml. */
-+		uint32_t at = pos;
-+		for (uint32_t i = 0; i < 24 && pos >= i && pos - i >= g_last_ib.from_dw; i++) {
-+			uint32_t h = g_last_ib.d[pos - i - g_last_ib.from_dw];
++	/* walk back to the packet header that contains (or precedes) the stop position */
++	if (pos >= g_last_ib.from_dw) {
++		for (uint32_t i = 0; i < 32 && i + 1 <= pos - g_last_ib.from_dw; i++) {
++			uint32_t at = pos - i;
++			uint32_t h = g_last_ib.d[at - g_last_ib.from_dw];
 +			uint32_t t = h >> 28;
 +			if (t == 7 || t == 4) {
-+				at = pos - i;
-+				printf("SWEET GPU: %s: packet at IB1+%#05x: %08x type %u %s %u\n", why, at, h, t,
-+				    t == 7 ? "opcode" : "reg", t == 7 ? ((h >> 16) & 0x7f) : ((h >> 8) & 0x7ffff));
-+				printf("SWEET GPU: %s: packet %s %u dwords\n", why, t == 7 ? "count" : "count",
++				printf("SWEET GPU: %s: packet at IB1+%#05x: %08x %s %s %u, %u dwords after the header\n",
++				    why, at, h, t == 7 ? "type7" : "type4",
++				    sweet_pm4_name(h), t == 7 ? ((h >> 16) & 0x7f) : ((h >> 8) & 0x7ffff),
 +				    t == 7 ? (h & 0x7fff) : (h & 0x7f));
 +				break;
 +			}
@@ -89,32 +116,37 @@ diff --git a/bsd/dev/sweet_a630.c b/bsd/dev/sweet_a630.c
 +	}
 +}
 +
- /* What the CP says when a submission does not come back (kernel log, safe on a collapsed GX). */
- void
- sweet_gpu_report(const char *why)
-@@ -2591,5 +2670,6 @@ sweet_gpu_report(const char *why)
+ /*
+  * Read-only state dump (docs/GPU_KERNEL.md, SWEET_GPU_SEL_DEBUG). GMU, gpucc and SMMU words are always read
+  * (CX is up); the GPU core is only read when the GX GDSC and the gfx3d clock are on, so a collapsed GX
+@@ -2982,6 +3092,9 @@ sweet_gpu_report(const char *why)
+ 		    why, w[52], w[60], w[59], w[61], w[62], w[64], w[63], w[66], w[65], w[68], w[67], w[70], w[69],
  		    w[72], w[71], w[54], w[53], w[56], w[55], w[78], w[77], w[79], w[58], w[57]);
  	}
-+	sweet_gpu_ib_tail_print(why, ((uint64_t)w[36] << 32) | w[35], w[37]);
++	if (w[0] & 1) {
++		sweet_gpu_ib_tail_print(why, w[37]);
++	}
  	sweet_log_sync();
  }
  
 diff --git a/iokit/Kernel/arm/SweetAdreno.cpp b/iokit/Kernel/arm/SweetAdreno.cpp
+index 2fc64a8..7665f2d 100644
 --- a/iokit/Kernel/arm/SweetAdreno.cpp
 +++ b/iokit/Kernel/arm/SweetAdreno.cpp
-@@ -49,6 +49,7 @@ extern "C" {
- void sweet_gpu_vm_flush(void);
+@@ -53,6 +53,7 @@ void sweet_gpu_unlock(void);
+ uint32_t sweet_gpu_epoch(void);
  bool sweet_gpu_check_fault(void);
  void sweet_gpu_cache_sync(void *va, size_t len);
 +void sweet_gpu_ib_tail(uint64_t iova, const uint32_t *ib, uint32_t size_dw);
  uint32_t sweet_gpu_submit(const uint64_t *ib_iova, const uint32_t *ib_dwords, unsigned count);
  bool sweet_gpu_fence_done(uint32_t fence);
  uint32_t sweet_gpu_fence_last(void);
-@@ -620,5 +621,10 @@ SweetAdrenoUserClient::submit(struct sweet_msm_gem_submit *r)
+@@ -774,6 +775,11 @@ SweetAdrenoUserClient::submit(struct sweet_msm_gem_submit *r)
+ 				*(volatile uint32_t *)(cb->kva + rl->submit_offset) = (uint32_t)v;
  			}
  			at += c->nr_relocs;
 +			if (i == 0 && cb->kva != NULL) {
-+				/* Keep the IB1 tail (after relocations) for the fault print: the CP wedges inside it. */
++				/* keep the IB1 tail (post-relocation: the bytes the CP will fetch) for the fault print */
 +				sweet_gpu_ib_tail(cb->iova + c->submit_offset,
 +				    (const uint32_t *)(cb->kva + c->submit_offset), c->size / 4);
 +			}

@@ -1,8 +1,8 @@
 diff --git a/bsd/dev/sweet_a630.c b/bsd/dev/sweet_a630.c
-index d6d5031..436acee 100644
+index d6d5031..c08b0a1 100644
 --- a/bsd/dev/sweet_a630.c
 +++ b/bsd/dev/sweet_a630.c
-@@ -2848,6 +2848,116 @@ sweet_gpu_fence_done(uint32_t fence)
+@@ -2848,6 +2848,132 @@ sweet_gpu_fence_done(uint32_t fence)
  	return (int32_t)(v - fence) >= 0;
  }
  
@@ -14,22 +14,38 @@ index d6d5031..436acee 100644
 + * says how much of it was left, so keep the tail of every IB1 as submitted (after relocations: the bytes the
 + * CP fetched) and print the dwords around the position the CP stopped at, next to the SMMU fault.
 + */
-+#define LAST_IB_DW 512
++#define IB_KEEP_DW 16384                        /* 64 KiB: every draw IB seen so far is well under this */
 +static struct {
 +	uint64_t iova;
 +	uint32_t size_dw;
 +	uint32_t from_dw;
 +	uint32_t count;
-+	uint32_t d[LAST_IB_DW];
++	uint32_t d[IB_KEEP_DW];
 +} g_last_ib;
++
++static int
++sweet_ib_armed(void)
++{
++	static int armed = -1;
++
++	if (armed < 0) {
++		int v = 0;
++		if (!PE_parse_boot_argn("sweetgpuib", &v, sizeof(v))) {
++			v = 0;
++		}
++		armed = v > 0;
++	}
++	return armed;
++}
 +
 +void
 +sweet_gpu_ib_tail(uint64_t iova, const uint32_t *ib, uint32_t size_dw)
 +{
-+	if (ib == NULL || size_dw == 0) {
++	if (ib == NULL || size_dw == 0 || !sweet_ib_armed()) {
 +		return;
 +	}
-+	uint32_t keep = size_dw < LAST_IB_DW ? size_dw : LAST_IB_DW;
++	/* keep the whole IB when it fits (the CP can stop anywhere in it), else its tail */
++	uint32_t keep = size_dw < IB_KEEP_DW ? size_dw : IB_KEEP_DW;
 +	g_last_ib.iova = iova;
 +	g_last_ib.size_dw = size_dw;
 +	g_last_ib.from_dw = size_dw - keep;
@@ -119,7 +135,7 @@ index d6d5031..436acee 100644
  /*
   * Read-only state dump (docs/GPU_KERNEL.md, SWEET_GPU_SEL_DEBUG). GMU, gpucc and SMMU words are always read
   * (CX is up); the GPU core is only read when the GX GDSC and the gfx3d clock are on, so a collapsed GX
-@@ -2982,6 +3092,9 @@ sweet_gpu_report(const char *why)
+@@ -2982,6 +3108,9 @@ sweet_gpu_report(const char *why)
  		    why, w[52], w[60], w[59], w[61], w[62], w[64], w[63], w[66], w[65], w[68], w[67], w[70], w[69],
  		    w[72], w[71], w[54], w[53], w[56], w[55], w[78], w[77], w[79], w[58], w[57]);
  	}

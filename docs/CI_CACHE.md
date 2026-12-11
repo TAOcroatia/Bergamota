@@ -1,10 +1,10 @@
-# CI caching for the xnu workflow
+# CI caching for the kernel and GPU workflows
 
-`.github/workflows/xnu.yml` uses two caches. Neither can change what the kernel
-contains: sources are always re-patched from `xnu/patches`, and every cached
-object is keyed on its full input.
+`.github/workflows/xnu.yml` and `.github/workflows/gpu-metal.yml` both cache;
+neither cache can change what the artifacts contain, because sources are always
+re-patched from the repo and every cached object is keyed on its full input.
 
-## What is cached
+## xnu workflow: what is cached
 
 1. **Host tools** (`hosttools-cache/hosttools.tgz`, ~0.9 MB): the files `build.sh`
    installs into `dxb/fakeroot` from Apple's `bootstrap_cmds` (mig/migcom),
@@ -34,6 +34,28 @@ object is keyed on its full input.
      `__FILE__` to `../../../../../xnu/...` in the kernel. The runner workspace path is
      constant, so absolute paths in the hash cost nothing.
 
+## GPU (Chlorophyll/Turnip) workflow
+
+1. **Mesa 26.2.5 source** (`<GPU_METAL_WORK>/mesa-src-26.2.5`, ~35 MB): the pristine
+   checkout `build-turnip.sh` clones `--shared` into `mesa-turnip26/mesa` before
+   applying its patches. Key: `mesa-src-26.2.5`, saved once.
+2. **Turnip ccache** (`<GPU_METAL_WORK>/.ccache`, max 3 GB): the ~1200 Mesa C/C++
+   compiles of `libchlorophyll.dylib`/`libvulkan_freedreno.dylib`. Every run starts
+   from an empty `$GPU_METAL_WORK`, so without this the whole driver is recompiled
+   each time even when only one Mesa patch changed. `build-turnip.sh` puts `ccache`
+   in front of `clang` in the meson cross file when it is installed
+   (`gpu/metal-patches/turnip-ccache.patch` carries that edit, because `gpu/metal` is
+   an archived read-only submodule), and the workflow sets the same `CCACHE_*`
+   settings as the kernel one. ccache hashes the source and the compiler itself, so a
+   changed patch recompiles only the files it touches; the link is not cached.
+   - Key: `gpu-ccache-v1-<os>-<arch>-mesa-26.2.5-<run_id>` with `restore-keys` on the
+     same prefix without `run_id`.
+   - A new entry is saved only when the run had misses (`dirty`), including after a
+     failed build, so partial progress is kept.
+   - Expected effect: a no-change rebuild turns ~10 min of `ninja` into a cache replay
+     plus the link; a one-file Mesa patch change only recompiles that file and whatever
+     includes it.
+
 ## Busting caches
 
 - Bump `CACHE_VERSION` in the workflow `env:` (invalidates both caches).
@@ -43,7 +65,7 @@ object is keyed on its full input.
 - Entries for `ci-cache` or other branches are not visible to `main` (and vice versa),
   except that branches can read the default branch's caches.
 
-## Is the kernel the same?
+## Is the kernel the same? (xnu)
 
 Compared main run 39478166902 (no cache), cold run (1077 misses) and warm run
 (1077/1077 hits): same size, same LC_UUID, same symbol table, and every byte outside
@@ -51,7 +73,7 @@ the `__CTF` section is identical. `__CTF` (ctfmerge output) differs between any 
 builds, cached or not (main vs. a fresh build differs too), so
 `SHA256SUMS` is not reproducible across runs with or without ccache.
 
-## Timings (macos-14, Build step; runner speed varies by about +-2 min)
+## Timings (macos-14, xnu Build step; runner speed varies by about +-2 min)
 
 | run | Build step |
 |---|---|

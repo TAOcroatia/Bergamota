@@ -1,0 +1,30 @@
+diff --git a/turnip/build-turnip.sh b/turnip/build-turnip.sh
+index 68f4b48..4cd2216 100755
+--- a/turnip/build-turnip.sh
++++ b/turnip/build-turnip.sh
+@@ -42,11 +42,23 @@ Cflags: -I$LIBDRM/include/drm -I$LIBDRM
+ Libs: -L$D/drm-ios-link -ldrm
+ EOP
+ SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
++# ccache: Mesa is ~1200 compiles and CI builds it in a fresh $WORK, so wrap the compilers when ccache is
++# installed (CI restores its directory from the actions cache; see .github/workflows/gpu-metal.yml). The
++# link is not cached, and ccache's own hashing decides per file, so a changed patch recompiles only what it
++# touches.
++if command -v ccache >/dev/null 2>&1; then
++    C_BIN="['ccache','xcrun','--sdk','iphoneos','clang','-arch','arm64e']"
++    CPP_BIN="['ccache','xcrun','--sdk','iphoneos','clang++','-arch','arm64e']"
++    echo "build-turnip: using ccache ($(ccache --version | head -1))"
++else
++    C_BIN="['xcrun','--sdk','iphoneos','clang','-arch','arm64e']"
++    CPP_BIN="['xcrun','--sdk','iphoneos','clang++','-arch','arm64e']"
++fi
+ # pkg_config_libdir (not only _path): Homebrew's host SPIRV-Tools would otherwise be found and linked into the arm64e dylib
+ cat > ios.cross <<EOT
+ [binaries]
+-c = ['xcrun','--sdk','iphoneos','clang','-arch','arm64e']
+-cpp = ['xcrun','--sdk','iphoneos','clang++','-arch','arm64e']
++c = $C_BIN
++cpp = $CPP_BIN
+ objc = ['xcrun','--sdk','iphoneos','clang','-arch','arm64e']
+ ar = ['xcrun','--sdk','iphoneos','ar']
+ strip = ['xcrun','--sdk','iphoneos','strip']

@@ -11,6 +11,16 @@ concurrency:
 
 env:
   GPU_METAL_WORK: /Users/runner/gpu-work
+  # Bump to throw away the Turnip ccache (see docs/CI_CACHE.md).
+  CACHE_VERSION: v1
+  # Turnip is ~1200 C/C++ compiles and every run starts from an empty $GPU_METAL_WORK, so the compilers are
+  # wrapped in ccache (gpu/metal/turnip/build-turnip.sh, carried as gpu/metal-patches/turnip-ccache.patch).
+  # Same settings as the kernel workflow; the link is not cached.
+  CCACHE_DIR: /Users/runner/gpu-work/.ccache
+  CCACHE_COMPRESS: "1"
+  CCACHE_MAXSIZE: 3G
+  CCACHE_SLOPPINESS: include_file_mtime,include_file_ctime
+  CCACHE_COMPILERCHECK: content
 
 jobs:
   build:
@@ -28,13 +38,17 @@ jobs:
           # patches in gpu/metal-patches/ and are applied here before the build.
           for p in gpu/metal-patches/*.patch; do git -C gpu/metal apply "$GITHUB_WORKSPACE/$p"; done
 
-      - name: Deps (brew bison/glslang/pkg-config + python venv)
+      - name: Deps (brew bison/glslang/pkg-config/ccache + python venv)
         run: |
-          brew install bison glslang pkg-config >/dev/null 2>&1 || true
+          brew install bison glslang pkg-config ccache >/dev/null 2>&1 || true
           mkdir -p "$GPU_METAL_WORK"
           python3 -m venv "$GPU_METAL_WORK/venv"
           "$GPU_METAL_WORK/venv/bin/pip" install --quiet meson ninja mako pyyaml packaging
           "$GPU_METAL_WORK/venv/bin/meson" --version
+          ccache --version | head -1
+          # ccache hashes `xcrun` for CCACHE_COMPILERCHECK=content, which does not change when Xcode does,
+          # so the toolchain goes into the cache key instead
+          echo "XCODE_VER=$(xcodebuild -version | head -1 | tr ' ' '-')" >> "$GITHUB_ENV"
           xcrun --sdk iphoneos --show-sdk-path
           xcrun -sdk iphoneos metal --version 2>&1 | head -1
 
@@ -49,6 +63,18 @@ jobs:
         run: |
           [ -d "$GPU_METAL_WORK/libdrm-src" ] || \
             git clone -q --depth 1 --branch libdrm-2.4.124 https://gitlab.freedesktop.org/mesa/drm.git "$GPU_METAL_WORK/libdrm-src"
+
+      - name: Restore ccache
+        id: ccache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: gpu-ccache-${{ env.CACHE_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ env.XCODE_VER }}-mesa-26.2.5-${{ github.run_id }}
+          restore-keys: |
+            gpu-ccache-${{ env.CACHE_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ env.XCODE_VER }}-mesa-26.2.5-
+
+      - name: ccache zero
+        run: ccache -z
 
       - name: Build Turnip (libchlorophyll.dylib)
         run: |
@@ -69,6 +95,22 @@ jobs:
         with:
           path: ${{ env.GPU_METAL_WORK }}/mesa-src-26.2.5
           key: ${{ steps.mesa-src.outputs.cache-primary-key }}
+
+      - name: ccache stats
+        if: always()
+        id: ccstats
+        run: |
+          ccache -s || true
+          miss=$(ccache --print-stats | awk '$1=="cache_miss"{print $2}')
+          echo "cache misses this run: ${miss:-unknown}"
+          if [ "${miss:-1}" != "0" ]; then echo "dirty=true" >> "$GITHUB_OUTPUT"; fi
+
+      - name: Save ccache
+        if: always() && steps.ccstats.outputs.dirty == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ${{ steps.ccache.outputs.cache-primary-key }}
 
       - name: Package artifacts
         if: always()

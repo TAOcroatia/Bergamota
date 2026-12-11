@@ -1,0 +1,103 @@
+diff --git a/bsd/dev/sweet_a630.c b/bsd/dev/sweet_a630.c
+index c967588..080703b 100644
+--- a/bsd/dev/sweet_a630.c
++++ b/bsd/dev/sweet_a630.c
+@@ -2960,6 +2960,90 @@ sweet_gpu_bo_search(const char *why, uint64_t far)
+ 	    (unsigned long long)(skipped >> 10), hits);
+ }
+ 
++/*
++ * The A2D engine (2D blits). Turnip's tu_clear_blit.cc programs the GRAS_A2D, RB_A2D and TPL1_A2D register blocks
++ * and then issues CP_BLIT(OP_SCALE); the engine walks the source as base + row * pitch and reads the UBWC flag
++ * planes through two more bases, so a fault raised inside a blit is one of four 64-bit base registers plus a
++ * row/column offset. Print all four with their pitch and size and where the FAR sits relative to each: that names
++ * the register the client filled with the wrong value, and whether the walk ran off an image whose base is fine.
++ */
++#define A2D_TPL1_SRC_BASE	0xb4c2u		/* INFO 0xb4c0, SIZE 0xb4c1, BASE lo/hi 0xb4c2/3, PITCH 0xb4c4 */
++#define A2D_TPL1_SRC_FLAG_BASE	0xb4cau		/* FLAG_BASE lo/hi, FLAG_PITCH 0xb4cc */
++#define A2D_RB_DST_BASE		0x8c18u		/* INFO 0x8c17, BASE lo/hi, PITCH 0x8c1a */
++#define A2D_RB_DST_FLAG_BASE	0x8c20u		/* FLAG_BASE lo/hi, FLAG_PITCH 0x8c22 */
++#define A2D_GRAS_BLT_CNTL	0x8400u
++#define A2D_RB_BLT_CNTL		0x8c00u
++#define A2D_SP_OUTPUT_INFO	0xacc0u
++
++static uint64_t
++a2d_qw(uint32_t reg)
++{
++	return ((uint64_t)gpu_r(reg + 1) << 32) | gpu_r(reg);
++}
++
++/* Where the FAR sits relative to one base: first row, row/column of a pitch walk, below, or past the height. */
++static void
++a2d_place(const char *what, uint64_t base, uint64_t pitch, uint32_t height, uint64_t far)
++{
++	if (base == 0) {
++		printf("SWEET GPU: A2D: %s base 0 (engine not using it)\n", what);
++		return;
++	}
++	if (far < base) {
++		printf("SWEET GPU: A2D: %s base %#llx: FAR is %llu bytes BELOW it\n", what,
++		    (unsigned long long)base, (unsigned long long)(base - far));
++	} else if (pitch == 0) {
++		printf("SWEET GPU: A2D: %s base %#llx: no pitch, FAR is %llu bytes past it\n", what,
++		    (unsigned long long)base, (unsigned long long)(far - base));
++	} else {
++		uint64_t rows = (far - base) / pitch;
++		printf("SWEET GPU: A2D: %s base %#llx pitch %llu: FAR is row %llu column %llu%s\n", what,
++		    (unsigned long long)base, (unsigned long long)pitch, (unsigned long long)rows,
++		    (unsigned long long)((far - base) % pitch),
++		    height != 0 && rows >= height ? " -- past the height, the walk ran off the image" : "");
++	}
++}
++
++static void
++sweet_gpu_a2d_probe(uint64_t far)
++{
++	uint64_t src, dst, sflag, dflag, spitch, dpitch, sflagpitch, dflagpitch;
++	uint32_t sinfo, ssize, dinfo, blt, rblt, out;
++
++	if (!gpu_regs) {
++		return;
++	}
++	src = a2d_qw(A2D_TPL1_SRC_BASE);
++	dst = a2d_qw(A2D_RB_DST_BASE);
++	sflag = a2d_qw(A2D_TPL1_SRC_FLAG_BASE);
++	dflag = a2d_qw(A2D_RB_DST_FLAG_BASE);
++	sinfo = gpu_r(A2D_TPL1_SRC_BASE - 2);
++	ssize = gpu_r(A2D_TPL1_SRC_BASE - 1);
++	dinfo = gpu_r(A2D_RB_DST_BASE - 1);
++	blt = gpu_r(A2D_GRAS_BLT_CNTL);
++	rblt = gpu_r(A2D_RB_BLT_CNTL);
++	out = gpu_r(A2D_SP_OUTPUT_INFO);
++	if (!(src | dst | sflag | dflag | blt | rblt | out)) {
++		printf("SWEET GPU: A2D: no blit programmed (all bases and controls 0); the fault is a 3D draw\n");
++		return;
++	}
++	/* every pitch keeps bytes >> 6: TPL1 A2D in bits 9..23, RB dest in bits 0..15, RB flag in bits 0..10 */
++	spitch = (uint64_t)((gpu_r(A2D_TPL1_SRC_BASE + 2) >> 9) & 0x7fffu) << 6;
++	dpitch = (uint64_t)(gpu_r(A2D_RB_DST_BASE + 2) & 0xffffu) << 6;
++	sflagpitch = (uint64_t)(gpu_r(A2D_TPL1_SRC_FLAG_BASE + 2) & 0xffu) << 6;
++	dflagpitch = (uint64_t)(gpu_r(A2D_RB_DST_FLAG_BASE + 2) & 0x7ffu) << 6;
++	printf("SWEET GPU: A2D: BLT_CNTL %#x/%#x SP_OUTPUT %#x; src info %#x size %ux%u; dst info %#x\n",
++	    blt, rblt, out, sinfo, ssize & 0x7fffu, (ssize >> 15) & 0x7fffu, dinfo);
++	printf("SWEET GPU: A2D: src %#llx pitch %llu dst %#llx pitch %llu flags %#llx/%llu %#llx/%llu\n",
++	    (unsigned long long)src, (unsigned long long)spitch, (unsigned long long)dst,
++	    (unsigned long long)dpitch, (unsigned long long)sflag, (unsigned long long)sflagpitch,
++	    (unsigned long long)dflag, (unsigned long long)dflagpitch);
++	a2d_place("src", src, spitch, (ssize >> 15) & 0x7fffu, far);
++	a2d_place("dst", dst, dpitch, 0, far);
++	a2d_place("src flag", sflag, sflagpitch, 0, far);
++	a2d_place("dst flag", dflag, dflagpitch, 0, far);
++}
++
+ /*
+  * A translation fault of the CP's context bank 1 (FSR fault bits; bit 10 is a status bit that read 0x400 from
+  * boot on hardware and is ignored). Logs it, clears it, and declares the GPU lost: the CP is wedged on the faulting
+@@ -2983,6 +3067,7 @@ sweet_gpu_check_fault(void)
+ 	far_hi = gpu_rd(b, SMMU_CB_FAR + 4);
+ 	printf("SWEET GPU: SMMU CB%u FAULT: FSR %#x FAR %#x%08x FSYNR0 %#x\n", CP_CB, fsr,
+ 	    far_hi, far_lo, gpu_rd(b, SMMU_CB_FSYNR0));
++	sweet_gpu_a2d_probe(((uint64_t)far_hi << 32) | far_lo);
+ 	sweet_gpu_va_probe(((uint64_t)far_hi << 32) | far_lo);
+ 	sweet_gpu_va_physical(((uint64_t)far_hi << 32) | far_lo);
+ 	sweet_gpu_bo_search("GPU FAULT (SMMU)", ((uint64_t)far_hi << 32) | far_lo);

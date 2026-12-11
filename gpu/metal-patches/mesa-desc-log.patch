@@ -1,11 +1,10 @@
 diff --git a/patches/mesa-26.2/ios-desc-log.patch b/patches/mesa-26.2/ios-desc-log.patch
 new file mode 100644
-index 0000000..09d8498
+index 0000000..587cb1e
 --- /dev/null
 +++ b/patches/mesa-26.2/ios-desc-log.patch
 @@ -0,0 +1,394 @@
 +diff --git a/src/freedreno/fdl/fd6_view.cc b/src/freedreno/fdl/fd6_view.cc
-+index 3ddcf0b..d4dcb16 100644
 +--- a/src/freedreno/fdl/fd6_view.cc
 ++++ b/src/freedreno/fdl/fd6_view.cc
 +@@ -11,6 +11,53 @@
@@ -62,7 +61,7 @@ index 0000000..09d8498
 + static enum a6xx_tex_type
 + fdl6_tex_type(enum fdl_view_type type, bool storage)
 + {
-+@@ -534,6 +581,21 @@ fdl6_view_init(struct fdl6_view *view, const struct fdl_layout **layouts,
++@@ -534,6 +581,21 @@
 +    if (is_d24s8 || blit_format == FMT6_Z24_UNORM_S8_UINT_AS_R8G8B8A8)
 +       blit_format = FMT6_Z24_UNORM_S8_UINT;
 + 
@@ -85,7 +84,6 @@ index 0000000..09d8498
 +    view->height = height;
 +    view->need_y2_align =
 +diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
-+index b04617d..2425585 100644
 +--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
 ++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
 +@@ -30,6 +30,36 @@
@@ -125,12 +123,12 @@ index 0000000..09d8498
 + enum tu_cmd_buffer_status {
 +    TU_CMD_BUFFER_STATUS_IDLE = 0,
 +    TU_CMD_BUFFER_STATUS_ACTIVE = 1,
-+@@ -1157,6 +1187,11 @@ void
++@@ -1157,6 +1187,11 @@
 + tu_cs_emit_draw_state(struct tu_cs *cs, uint32_t id, struct tu_draw_state state)
 + {
 +    uint32_t enable_mask;
 ++
-++   if (state.iova && (state.iova < 0x80000000ull || state.iova >= 0x82000000ull))
+++   if (state.iova && (state.iova < 0x80000000ull || state.iova >= 0x100000000ull))
 ++      ios_ds_line("DRAWSTATE-BAD id=%u iova=%#llx size=%u writeable=%d", id,
 ++                  (unsigned long long)state.iova, state.size, (int)state.writeable);
 ++
@@ -138,16 +136,15 @@ index 0000000..09d8498
 +    case TU_DRAW_STATE_VS:
 +    case TU_DRAW_STATE_FS:
 +diff --git a/src/freedreno/vulkan/tu_descriptor_set.cc b/src/freedreno/vulkan/tu_descriptor_set.cc
-+index 2ff6826..8d2d925 100644
 +--- a/src/freedreno/vulkan/tu_descriptor_set.cc
 ++++ b/src/freedreno/vulkan/tu_descriptor_set.cc
-+@@ -35,6 +35,53 @@
++@@ -35,6 +35,54 @@
 + #include "tu_subsampled_image.h"
 + #include "fdl/fd6_format_table.h"
 + 
 ++/* ios-desc-log: Bergamota diagnostic. Every GPU address a shader can be handed (UBO, SSBO/buffer, image) passes
-++ * through these writers, so a 64-bit value outside the kernel's client VA range (0x80000000-0x100000000, in
-++ * practice < 0x82000000) is a CPU pointer that leaked into a descriptor. /private/var/tmp/tu-desc.log;
+++ * through these writers, so a 64-bit value outside the kernel's client VA range (0x80000000-0x100000000) is a
+++ * CPU pointer that leaked into a descriptor. /private/var/tmp/tu-desc.log;
 ++ * /private/var/tmp/tu-desc.on also logs the good ones. */
 ++#include <fcntl.h>
 ++#include <stdarg.h>
@@ -185,7 +182,8 @@ index 0000000..09d8498
 ++}
 ++
 ++#define IOS_VA_LO 0x80000000ull
-++#define IOS_VA_HI 0x82000000ull
+++#define IOS_VA_HI 0x100000000ull    /* the whole client window: BOs are first-fit from IOS_VA_LO, and a process
+++                                     * that allocates more than 32 MB reaches past an arbitrary 0x82000000 */
 ++static int
 ++ios_va_bad(uint64_t va)
 ++{
@@ -195,7 +193,7 @@ index 0000000..09d8498
 + static inline uint8_t *
 + pool_base(struct tu_descriptor_pool *pool)
 + {
-+@@ -1137,6 +1184,9 @@ write_buffer_descriptor_addr(const struct tu_device *device,
++@@ -1137,6 +1185,9 @@
 +    uint64_t va = buffer_info->address;
 +    uint32_t range = buffer_info->range;
 + 
@@ -205,7 +203,7 @@ index 0000000..09d8498
 +    if (info->props.storage_16bit) {
 +       fdl6_buffer_view_init<CHIP>(dst, PIPE_FORMAT_R16_UINT, tu_swiz(X, Y, Z, W), va, range, 1, ssbo_emulation_mode);
 +       dst += FDL6_TEX_CONST_DWORDS;
-+@@ -1178,6 +1228,8 @@ write_ubo_descriptor_addr(uint32_t *dst,
++@@ -1178,6 +1229,8 @@
 +    uint64_t va = buffer_info->address;
 +    /* The HW range is in vec4 units */
 +    uint32_t range = va ? DIV_ROUND_UP(buffer_info->range, 16) : 0;
@@ -214,7 +212,7 @@ index 0000000..09d8498
 +    dst[0] = A6XX_UBO_0_BASE_LO(va);
 +    dst[1] = A6XX_UBO_1_BASE_HI(va >> 32) | A6XX_UBO_1_SIZE(range);
 + 
-+@@ -1204,6 +1256,21 @@ write_image_descriptor(uint32_t *dst,
++@@ -1204,6 +1257,21 @@
 + 
 +    VK_FROM_HANDLE(tu_image_view, iview, image_info->imageView);
 + 
@@ -237,10 +235,9 @@ index 0000000..09d8498
 +       memcpy(dst, iview->view.storage_descriptor, sizeof(iview->view.storage_descriptor));
 +    } else {
 +diff --git a/src/freedreno/vulkan/tu_knl_drm_msm.cc b/src/freedreno/vulkan/tu_knl_drm_msm.cc
-+index 84ab61f..18a92d8 100644
 +--- a/src/freedreno/vulkan/tu_knl_drm_msm.cc
 ++++ b/src/freedreno/vulkan/tu_knl_drm_msm.cc
-+@@ -28,6 +28,147 @@
++@@ -28,6 +28,150 @@
 + #include "tu_queue.h"
 + #include "tu_rmv.h"
 + 
@@ -285,8 +282,12 @@ index 0000000..09d8498
 ++   }
 ++}
 ++
-++#define IOS_IB_VA_LO 0x80000000ull
-++#define IOS_IB_VA_HI 0x82000000ull
+++/* iOS keeps the app heap and the dyld shared cache at 0x1_00000000-0x1_ffffffff, so a 64-bit address built
+++ * from a CPU pointer has a high dword of 1 and a 128-byte-aligned low dword; when the high dword is lost, the
+++ * fault names that low dword alone. Both forms are what this scan looks for. The old "in the client window but
+++ * above every buffer" rule is gone: it matched float constants and the operand of a type-4 header
+++ * (0x4X....01 followed by 1), which was most of what it ever logged. */
+++#define IOS_IB_PTR_HI 1u
 ++
 ++static unsigned ios_ib_lines, ios_ib_bad, ios_ib_submits;
 ++
@@ -302,8 +303,7 @@ index 0000000..09d8498
 ++    * payload), so a parameter such as a base address lands on either parity. */
 ++   for (uint32_t i = 0; i < n; i++) {
 ++      uint32_t lo = d[i], hi = i + 1 < n ? d[i + 1] : 0;
-++      bool bad = ((lo & 0x7f) == 0 && lo >= IOS_IB_VA_HI && lo < 0xff000000u) ||  /* in-window, above any BO */
-++                 (hi == 1 && lo != 0);                                          /* 0x1_xxxxxxxx: CPU pointer */
+++      bool bad = hi == IOS_IB_PTR_HI && (lo & 0x7f) == 0 && lo >= 0x80000000u;   /* 0x1_xxxxxxxx: CPU pointer */
 ++      if (!bad)
 ++         continue;
 ++      ios_ib_bad++;
@@ -370,7 +370,7 @@ index 0000000..09d8498
 ++      uint32_t n = (uint32_t)(bo->size / 4);
 ++      for (uint32_t i = 0; i < n; i++) {
 ++         uint32_t lo = d[i], hi = i + 1 < n ? d[i + 1] : 0;
-++         if (hi != 0 || (lo & 0x7f) != 0 || lo < IOS_IB_VA_HI || lo >= 0xff000000u)
+++         if (hi != IOS_IB_PTR_HI || (lo & 0x7f) != 0 || lo < 0x80000000u)
 ++            continue;
 ++         ios_ib_bad++;
 ++         if (ios_ib_lines >= 4000)
@@ -388,7 +388,7 @@ index 0000000..09d8498
 + static int
 + tu_drm_get_param(int fd, uint32_t param, uint64_t *value)
 + {
-+@@ -1501,6 +1642,9 @@ msm_queue_submit(struct tu_queue *queue, void *_submit,
++@@ -1525,6 +1669,9 @@
 +          }
 +       }
 + 

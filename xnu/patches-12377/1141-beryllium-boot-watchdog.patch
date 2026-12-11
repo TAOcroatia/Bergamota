@@ -110,10 +110,10 @@ index a627530..94c09fa 100644
  	sweet_a630_probe();	/* sweetgpu=N, beryllium only, off by default */
 diff --git a/bsd/dev/sweet_wdt.c b/bsd/dev/sweet_wdt.c
 new file mode 100644
-index 0000000..5fd0567
+index 0000000..81c889f
 --- /dev/null
 +++ b/bsd/dev/sweet_wdt.c
-@@ -0,0 +1,176 @@
+@@ -0,0 +1,189 @@
 +/*
 + * SWEET boot watchdog (beryllium): reset the SoC if userspace never comes up.
 + *
@@ -134,7 +134,7 @@ index 0000000..5fd0567
 + * A root sysctl re-arms or disarms it at run time:
 + *
 + *   sysctl kern.sweet_wd            -> seconds left (0 = disarmed)
-+ *   sysctl -w kern.sweet_wd=120     -> arm for 120 s from now
++ *   sysctl -w kern.sweet_wd=120     -> arm for 120 s from now (watchdogd cannot disarm this one)
 + *   sysctl -w kern.sweet_wd=0       -> disarm
 + *
 + * Boot args:
@@ -162,6 +162,7 @@ index 0000000..5fd0567
 +
 +static volatile uint32_t swd_remaining;     /* seconds left; 0 = disarmed */
 +static bool swd_configured;                 /* armed at least once (panic mode flag) */
++static bool swd_sticky;                     /* armed by sysctl: watchdogd's check-in must not disarm it */
 +static uint32_t swd_secs;                   /* what the last arm asked for */
 +static char swd_mode[16] = "bootloader";
 +
@@ -181,13 +182,23 @@ index 0000000..5fd0567
 +	printf("SWEET WDT: armed %u s (%s), a hang resets to %s\n", secs, why, swd_mode);
 +}
 +
-+/* watchdogd is up: the boot got as far as a working user client. */
++/*
++ * watchdogd is up: the boot got as far as a working user client.
++ *
++ * A watchdog armed at boot is disarmed here. One armed by hand (sysctl) is not: it is the
++ * caller's own timeout, and testing it must not depend on a hang (arm 60 s, do the risky
++ * thing, disarm; or let it fire to test the reset path).
++ */
 +void
 +sweet_wdt_kick(const char *who)
 +{
 +	uint32_t rem = swd_remaining;
 +
 +	if (!swd_configured || rem == 0) {
++		return;
++	}
++	if (swd_sticky) {
++		printf("SWEET WDT: check-in by %s ignored (armed by sysctl), %u s left\n", who, rem);
 +		return;
 +	}
 +	swd_remaining = 0;
@@ -252,8 +263,10 @@ index 0000000..5fd0567
 +			printf("SWEET WDT: disarmed by sysctl\n");
 +		}
 +		swd_remaining = 0;
++		swd_sticky = false;
 +		return 0;
 +	}
++	swd_sticky = true;      /* a hand-armed timeout is not cancelled by watchdogd's check-in */
 +	swd_arm((uint32_t)value, "sysctl");
 +	return 0;
 +}

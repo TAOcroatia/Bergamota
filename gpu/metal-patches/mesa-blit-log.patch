@@ -1,0 +1,213 @@
+diff --git a/patches/mesa-26.2/ios-blit-log.patch b/patches/mesa-26.2/ios-blit-log.patch
+new file mode 100644
+index 0000000..576b380
+--- /dev/null
++++ b/patches/mesa-26.2/ios-blit-log.patch
+@@ -0,0 +1,207 @@
++diff --git a/src/freedreno/vulkan/tu_clear_blit.cc b/src/freedreno/vulkan/tu_clear_blit.cc
++index 387c7d5..257c5bc 100644
++--- a/src/freedreno/vulkan/tu_clear_blit.cc
+++++ b/src/freedreno/vulkan/tu_clear_blit.cc
++@@ -28,6 +28,77 @@
++ 
++ static const VkOffset2D blt_no_coord = { ~0, ~0 };
++ 
+++/* ios-blit-log: Bergamota diagnostic. The R2D (A2D) engine takes its addresses from iview->base_addr and
+++ * iview->ubwc_addr; the SMMU fault this phone sees under the iOS 26 UI cannot be traced back to a buffer or
+++ * the command stream, so log every A2D source/destination the driver programs, with a note when an address is
+++ * outside the kernel's GPU window [0x80000000, 0x100000000). Logs to /private/var/tmp/tu-blit.log; the per-blit
+++ * line only while /private/var/tmp/tu-blit.on exists (the file is appended across launches: truncate it).
+++ * /private/var/tmp/tu-nor2d.on instead routes blits to the 3D path (A/B test for the same fault).
+++ */
+++#include <fcntl.h>
+++#include <stdarg.h>
+++#include <stdio.h>
+++#include <string.h>
+++#include <unistd.h>
+++
+++/* Both knobs are read once per process: arming one needs a fresh client anyway (the shim restarts it). */
+++static int
+++ios_blit_on(void)
+++{
+++   static int on;
+++   if (on == 0)
+++      on = access("/private/var/tmp/tu-blit.on", F_OK) == 0 ? 1 : 2;
+++   return on == 1;
+++}
+++
+++static int
+++ios_nor2d_on(void)
+++{
+++   static int on;
+++   if (on == 0)
+++      on = access("/private/var/tmp/tu-nor2d.on", F_OK) == 0 ? 1 : 2;
+++   return on == 1;
+++}
+++
+++static void
+++ios_blit_line(const char *fmt, ...)
+++{
+++   char buf[512], msg[448];
+++   va_list ap;
+++   int n;
+++   va_start(ap, fmt);
+++   vsnprintf(msg, sizeof(msg), fmt, ap);
+++   va_end(ap);
+++   n = snprintf(buf, sizeof(buf), "[%d] %s\n", (int)getpid(), msg);
+++   if (n > 0 && n < (int)sizeof(buf)) {
+++      int fd = open("/private/var/tmp/tu-blit.log", O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+++      if (fd >= 0) {
+++         ssize_t w = write(fd, buf, n);
+++         (void)w;
+++         close(fd);
+++      }
+++   }
+++}
+++
+++static const char *
+++ios_blit_range(uint64_t v)
+++{
+++   return (v >= 0x80000000ull && v < 0x100000000ull) ? "in" : "OUT";
+++}
+++
+++static void
+++ios_blit_note(const char *what, const struct fdl6_view *iview, uint32_t layer)
+++{
+++   if (!ios_blit_on())
+++      return;
+++   uint64_t base = iview->base_addr + (uint64_t)iview->layer_size * layer;
+++   uint64_t flag = iview->ubwc_addr + (uint64_t)iview->ubwc_layer_size * layer;
+++   ios_blit_line("A2D %s layer %u base %#llx %s flag %#llx %s pitch %u ubwc %u lsize %u flsize %u fmt %d %ux%u",
+++                 what, layer, (unsigned long long)base, ios_blit_range(base),
+++                 (unsigned long long)flag, ios_blit_range(flag), iview->pitch, iview->ubwc_enabled,
+++                 iview->layer_size, iview->ubwc_layer_size, (int)iview->format, iview->width, iview->height);
+++}
+++
++ /* The helpers below quantize floats to match shader export behavior and avoid
++  * rounding mismatches between hardware paths (R2D blit engine, 3D pipeline,
++  * etc.).
++@@ -420,6 +491,7 @@ r2d_src(struct tu_cmd_buffer *cmd,
++         VkFilter filter,
++         enum pipe_format dst_format)
++ {
+++   ios_blit_note("src", iview, layer);
++    uint32_t src_info = iview->TPL1_A2D_SRC_TEXTURE_INFO;
++    if (filter != VK_FILTER_NEAREST)
++       src_info |= A6XX_TPL1_A2D_SRC_TEXTURE_INFO_FILTER;
++@@ -514,6 +586,7 @@ static void
++ r2d_dst(struct tu_cs *cs, const struct fdl6_view *iview, uint32_t layer,
++         enum pipe_format src_format)
++ {
+++   ios_blit_note("dst", iview, layer);
++    uint32_t dst_info = iview->RB_A2D_DEST_BUFFER_INFO;
++    enum a6xx_format fmt = (enum a6xx_format) pkt_field_get(
++       A6XX_RB_A2D_DEST_BUFFER_INFO_COLOR_FORMAT, dst_info);
++@@ -1989,6 +2062,18 @@ static const struct blit_ops r3d_ops = {
++    .teardown = r3d_teardown<CHIP>,
++ };
++ 
+++/* ios-nor2d: with /private/var/tmp/tu-nor2d.on route the 2D-engine paths through the 3D pipeline (Bergamota
+++ * A/B test: the SMMU fault seen under the iOS 26 UI follows an A2D blit, and 3D draws do not need the engine).
+++ * The 2D engine's LRZ helpers keep their own path; everything a client blit, copy, clear, fill or resolve reaches
+++ * goes through here.
+++ */
+++template <chip CHIP>
+++static const struct blit_ops *
+++ios_r2d_or_3d(void)
+++{
+++   return ios_nor2d_on() ? &r3d_ops<CHIP> : &r2d_ops<CHIP>;
+++}
+++
++ /* passthrough set coords from 3D extents */
++ static void
++ coords(const struct blit_ops *ops,
++@@ -2419,7 +2504,7 @@ tu6_blit_image(struct tu_cmd_buffer *cmd,
++                const VkImageBlit2 *info,
++                VkFilter filter)
++ {
++-   const struct blit_ops *ops = &r2d_ops<CHIP>;
+++   const struct blit_ops *ops = ios_r2d_or_3d<CHIP>();
++    struct tu_cs *cs = &cmd->cs;
++    bool z_scale = false;
++    uint32_t layers = info->dstOffsets[1].z - info->dstOffsets[0].z;
++@@ -2473,6 +2558,8 @@ tu6_blit_image(struct tu_cmd_buffer *cmd,
++       ops = &r3d_ops<CHIP>;
++       blit_param = z_scale ? R3D_Z_SCALE : 0;
++    }
+++   if (ops == &r3d_ops<CHIP> && !z_scale)
+++      blit_param = 0;   /* ios-nor2d: rotation is a 2D-engine parameter */
++ 
++    /* use the right format in setup() for D32_S8 */
++    enum pipe_format src_format = tu_aspects_to_plane(
++@@ -2610,7 +2697,7 @@ tu_copy_buffer_to_image(struct tu_cmd_buffer *cmd,
++       copy_format(dst_image->vk.format, info->imageSubresource.aspectMask);
++    enum pipe_format dst_format =
++       copy_format(dst_image->vk.format, info->imageSubresource.aspectMask);
++-   const struct blit_ops *ops = &r2d_ops<CHIP>;
+++   const struct blit_ops *ops = ios_r2d_or_3d<CHIP>();
++ 
++    /* special case for buffer to stencil */
++    if (dst_image->vk.format == VK_FORMAT_D24_UNORM_S8_UINT &&
++@@ -2835,7 +2922,7 @@ tu_copy_image_to_buffer(struct tu_cmd_buffer *cmd,
++       copy_format(src_image->vk.format, info->imageSubresource.aspectMask);
++    enum pipe_format src_format =
++       copy_format(src_image->vk.format, info->imageSubresource.aspectMask);
++-   const struct blit_ops *ops = &r2d_ops<CHIP>;
+++   const struct blit_ops *ops = ios_r2d_or_3d<CHIP>();
++ 
++    if (src_image->vk.format == VK_FORMAT_D24_UNORM_S8_UINT &&
++        info->imageSubresource.aspectMask == VK_IMAGE_ASPECT_STENCIL_BIT) {
++@@ -3061,7 +3148,7 @@ tu_copy_image_to_image(struct tu_cmd_buffer *cmd,
++                        struct tu_image *dst_image,
++                        const VkImageCopy2 *info)
++ {
++-   const struct blit_ops *ops = &r2d_ops<CHIP>;
+++   const struct blit_ops *ops = ios_r2d_or_3d<CHIP>();
++    struct tu_cs *cs = &cmd->cs;
++ 
++    if (dst_image->layout[0].nr_samples > 1)
++@@ -3510,7 +3597,7 @@ copy_buffer(struct tu_cmd_buffer *cmd,
++             uint32_t block_size,
++             bool *unaligned_store)
++ {
++-   const struct blit_ops *ops = &r2d_ops<CHIP>;
+++   const struct blit_ops *ops = ios_r2d_or_3d<CHIP>();
++    struct tu_cs *cs = &cmd->cs;
++    uint64_t blocks = size / block_size;
++    enum pipe_format format;
++@@ -3646,7 +3733,7 @@ tu_cmd_fill_buffer(VkCommandBuffer commandBuffer,
++                    uint32_t data)
++ {
++    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
++-   const struct blit_ops *ops = &r2d_ops<CHIP>;
+++   const struct blit_ops *ops = ios_r2d_or_3d<CHIP>();
++    struct tu_cs *cs = &cmd->cs;
++ 
++    trace_start_fill_buffer(&cmd->trace, &cmd->cs, cmd);
++@@ -3749,7 +3836,7 @@ tu_CmdResolveImage2(VkCommandBuffer commandBuffer,
++       (VkSampleCountFlagBits) src_image->layout[0].nr_samples;
++    bool shader_resolve = !r2d_can_resolve(cmd->device, src_image->vk.format);
++    const struct blit_ops *ops =
++-      shader_resolve ? &r3d_ops<CHIP> : &r2d_ops<CHIP>;
+++      shader_resolve ? &r3d_ops<CHIP> : ios_r2d_or_3d<CHIP>();
++ 
++    ops->setup(cmd, cs, src_format, dst_format,
++               VK_IMAGE_ASPECT_COLOR_BIT, 0, false, dst_image->layout[0].ubwc, 
++@@ -3802,7 +3889,7 @@ resolve_sysmem(struct tu_cmd_buffer *cmd,
++                bool src_separate_ds,
++                bool dst_separate_ds)
++ {
++-   const struct blit_ops *ops = &r2d_ops<CHIP>;
+++   const struct blit_ops *ops = ios_r2d_or_3d<CHIP>();
++ 
++    /* A2D does not support "unresolve". */
++    if (dst->image->layout[0].nr_samples > 1 ||
++@@ -4964,7 +5051,7 @@ clear_sysmem_attachment(struct tu_cmd_buffer *cmd,
++    const struct tu_framebuffer *fb = cmd->state.framebuffer;
++    const struct tu_image_view *iview = cmd->state.attachments[a];
++    const uint32_t clear_views = cmd->state.pass->attachments[a].used_views;
++-   const struct blit_ops *ops = &r2d_ops<CHIP>;
+++   const struct blit_ops *ops = ios_r2d_or_3d<CHIP>();
++    const VkClearValue *value = &cmd->state.clear_values[a];
++    if (cmd->state.pass->attachments[a].samples > 1)
++       ops = &r3d_ops<CHIP>;

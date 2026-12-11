@@ -1,0 +1,180 @@
+diff --git a/bsd/dev/sweet_a630.c b/bsd/dev/sweet_a630.c
+--- a/bsd/dev/sweet_a630.c
++++ b/bsd/dev/sweet_a630.c
+@@ -2518,6 +2518,34 @@
+ } gvm_free[GVM_MAXFREE];
+ static unsigned gvm_nfree;
+ 
++/*
++ * VA history (Bergamota diagnosis). A fault names an address inside the client window that is not mapped, and
++ * the two candidate explanations differ in the address space itself: a stale iova (a buffer that was freed, so
++ * the fault address is a hole between live buffers, close to mapped pages) or a value that is not an iova at
++ * all (a CPU pointer, so the fault address is in untouched space or far from anything mapped). Keep the last
++ * range operations and the high-water marks, and answer both questions when the fault is reported.
++ */
++#define GVM_LOG_N 96
++static struct {
++	uint64_t iova, size;
++	char	 kind;          /* A alloc, R reserve, F free, U unmap */
++} gvm_log[GVM_LOG_N];
++static uint64_t gvm_log_seq, gvm_hi;
++static uint32_t gvm_map_fail;   /* vm_map refused: a BO with an iova and no PTE faults on its first access */
++
++static void
++gvm_log_add(char kind, uint64_t iova, uint64_t size)
++{
++	unsigned i = (unsigned)(gvm_log_seq++ % GVM_LOG_N);
++
++	gvm_log[i].kind = kind;
++	gvm_log[i].iova = iova;
++	gvm_log[i].size = size;
++	if ((kind == 'A' || kind == 'R') && iova + size > gvm_hi) {
++		gvm_hi = iova + size;
++	}
++}
++
+ extern void SweetAdrenoPublish(void);   /* iokit/Kernel/arm/SweetAdreno.cpp */
+ void sweet_gpu_report(const char *why);
+ 
+@@ -2614,6 +2642,7 @@
+ 		if (gvm_free[i].size >= need) {
+ 			*iova = gvm_free[i].start;
+ 			*taken = need;
++			gvm_log_add('A', *iova, size);
+ 			gvm_free[i].start += need;
+ 			gvm_free[i].size -= need;
+ 			if (gvm_free[i].size == 0) {
+@@ -2638,6 +2667,7 @@
+ 		if (iova < s || iova + size > e) {
+ 			continue;
+ 		}
++		gvm_log_add('R', iova, size);
+ 		if (iova == s && iova + size == e) {
+ 			memmove(&gvm_free[i], &gvm_free[i + 1], (gvm_nfree - i - 1) * sizeof(gvm_free[0]));
+ 			gvm_nfree--;
+@@ -2667,6 +2697,8 @@
+ {
+ 	unsigned i = 0;
+ 
++	gvm_log_add('F', iova, size);
++
+ 	while (i < gvm_nfree && gvm_free[i].start < iova) {
+ 		i++;
+ 	}
+@@ -2701,6 +2733,7 @@
+ 	volatile uint64_t *slot;
+ 
+ 	if (!a630_dev.ready || (pa & ~PA_MASK) || (iova & 0xfff) || !(slot = gvm_slot(iova, true))) {
++		gvm_map_fail++;
+ 		return false;
+ 	}
+ 	pte_wr((vm_offset_t)slot, 0, pa | PTE_PAGE_NC | (readonly ? PTE_RDONLY : 0));
+@@ -2718,6 +2751,78 @@
+ }
+ 
+ /*
++ * What the fault address is in our own bookkeeping (Bergamota diagnosis). The client window is
++ * [GVM_BASE, GVM_END) and first-fit hands out space from the front, so "the highest iova ever handed out" is a
++ * hard boundary: an address above it was never an iova at all, which is what the low half of a 64-bit CPU
++ * pointer looks like once the high dword is lost. Below it, the address is either inside a live allocation
++ * (where the nearest mapped page is within a page or two: an overrun) or inside a free block (a stale iova).
++ */
++static void
++sweet_gpu_va_probe(uint64_t far)
++{
++	uint64_t page = far & ~0xfffull, below = 0, above = 0, d, region = page & ~0x1fffffull;
++	volatile uint64_t *slot;
++	unsigned fb = 0, in_region = 0;
++	bool in_free = false;
++
++	for (unsigned i = 0; i < gvm_nfree; i++) {
++		if (far >= gvm_free[i].start && far < gvm_free[i].start + gvm_free[i].size) {
++			fb = i;
++			in_free = true;
++			break;
++		}
++	}
++	printf("SWEET GPU: VA: FAR %#llx page %#llx; highest iova handed out %#llx, %#llx mapped bytes in %u pages, %u free blocks, %u map failures\n",
++	    (unsigned long long)far, (unsigned long long)page, (unsigned long long)gvm_hi,
++	    (unsigned long long)a630_dev.bytes_mapped, (unsigned)(a630_dev.bytes_mapped >> 12), gvm_nfree,
++	    gvm_map_fail);
++	if (gvm_hi && far >= gvm_hi) {
++		printf("SWEET GPU: VA: above everything ever allocated by %#llx: not an iova of this driver\n",
++		    (unsigned long long)(far - gvm_hi));
++	}
++	if (in_free) {
++		printf("SWEET GPU: VA: inside free block %u of %u (%#llx+%#llx): %#llx past its start, %#llx before its end\n",
++		    fb, gvm_nfree, (unsigned long long)gvm_free[fb].start, (unsigned long long)gvm_free[fb].size,
++		    (unsigned long long)(far - gvm_free[fb].start),
++		    (unsigned long long)(gvm_free[fb].start + gvm_free[fb].size - far));
++	}
++	slot = gvm_slot(page, false);
++	printf("SWEET GPU: VA: page slot %s\n", slot == NULL ? "in a region with no page table" :
++	    (*slot ? "mapped" : "in a table, page not mapped (never mapped or freed)"));
++	for (d = 0x1000; d <= 0x200000; d += 0x1000) {
++		volatile uint64_t *s = page >= d ? gvm_slot(page - d, false) : NULL;
++		if (s && *s) {
++			below = page - d;
++			break;
++		}
++	}
++	for (d = 0x1000; d <= 0x200000; d += 0x1000) {
++		volatile uint64_t *s = gvm_slot(page + d, false);
++		if (s && *s) {
++			above = page + d;
++			break;
++		}
++	}
++	for (d = 0; d < 0x200000; d += 0x1000) {
++		volatile uint64_t *s = gvm_slot(region + d, false);
++		if (s && *s) {
++			in_region++;
++		}
++	}
++	printf("SWEET GPU: VA: nearest mapped page below %#llx (%#llx back), above %#llx (%#llx on); %u of 512 pages mapped in region %#llx\n",
++	    (unsigned long long)below, (unsigned long long)(below ? page - below : 0),
++	    (unsigned long long)above, (unsigned long long)(above ? above - page : 0), in_region,
++	    (unsigned long long)region);
++	printf("SWEET GPU: VA: last range operations, newest first:");
++	for (unsigned k = 0; k < 12 && k < gvm_log_seq; k++) {
++		unsigned i = (unsigned)((gvm_log_seq - 1 - k) % GVM_LOG_N);
++		printf(" %c%#llx+%#llx", gvm_log[i].kind, (unsigned long long)gvm_log[i].iova,
++		    (unsigned long long)gvm_log[i].size);
++	}
++	printf("\n");
++}
++
++/*
+  * A translation fault of the CP's context bank 1 (FSR fault bits; bit 10 is a status bit that read 0x400 from
+  * boot on hardware and is ignored). Logs it, clears it, and declares the GPU lost: the CP is wedged on the faulting
+  * access (the context terminates instead of stalling, but the CP does not recover) and nothing is reset here.
+@@ -2726,7 +2831,7 @@
+ sweet_gpu_check_fault(void)
+ {
+ 	vm_offset_t b;
+-	uint32_t fsr;
++	uint32_t fsr, far_lo, far_hi;
+ 
+ 	if (!a630_dev.ready || !smmu_base) {
+ 		return false;
+@@ -2736,8 +2841,11 @@
+ 	if (!(fsr & 0xc00001feu)) {
+ 		return false;
+ 	}
++	far_lo = gpu_rd(b, SMMU_CB_FAR);
++	far_hi = gpu_rd(b, SMMU_CB_FAR + 4);
+ 	printf("SWEET GPU: SMMU CB%u FAULT: FSR %#x FAR %#x%08x FSYNR0 %#x\n", CP_CB, fsr,
+-	    gpu_rd(b, SMMU_CB_FAR + 4), gpu_rd(b, SMMU_CB_FAR), gpu_rd(b, SMMU_CB_FSYNR0));
++	    far_hi, far_lo, gpu_rd(b, SMMU_CB_FSYNR0));
++	sweet_gpu_va_probe(((uint64_t)far_hi << 32) | far_lo);
+ 	gpu_wr(b, SMMU_CB_FSR, fsr);
+ 	if (!a630_dev.lost) {
+ 		a630_dev.hangs++;
+@@ -2754,6 +2862,7 @@
+ void
+ sweet_gpu_vm_unmap(uint64_t iova, uint64_t size)
+ {
++	gvm_log_add('U', iova, size);           /* a whole unmap at once: log the range, not every page */
+ 	for (uint64_t d = 0; d < size; d += 0x1000) {
+ 		volatile uint64_t *slot = gvm_slot(iova + d, false);
+ 		if (slot && *slot) {

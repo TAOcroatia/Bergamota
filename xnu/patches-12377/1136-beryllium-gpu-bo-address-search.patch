@@ -1,16 +1,17 @@
 diff --git a/bsd/dev/sweet_a630.c b/bsd/dev/sweet_a630.c
 --- a/bsd/dev/sweet_a630.c
 +++ b/bsd/dev/sweet_a630.c
-@@ -2547,6 +2547,8 @@
+@@ -2547,6 +2547,9 @@
  }
  
  extern void SweetAdrenoPublish(void);   /* iokit/Kernel/arm/SweetAdreno.cpp */
-+extern uint32_t sweet_gpu_bo_count(void);
-+extern bool sweet_gpu_bo_at(uint32_t i, uint64_t *iova, uint64_t *size, uint64_t *kva);
++extern uint32_t sweet_gpu_bo_gens(void);
++extern uint32_t sweet_gpu_bo_count(uint32_t gen);
++extern bool sweet_gpu_bo_at(uint32_t gen, uint32_t i, uint64_t *iova, uint64_t *size, uint64_t *kva);
  void sweet_gpu_report(const char *why);
  
  static bool
-@@ -2823,6 +2825,74 @@
+@@ -2823,6 +2826,81 @@
  }
  
  /*
@@ -35,14 +36,20 @@ diff --git a/bsd/dev/sweet_a630.c b/bsd/dev/sweet_a630.c
 +	if (far32 < 0x1000) {
 +		return;
 +	}
-+	printf("SWEET GPU: %s: searching the %u buffers of the last submission for %#x / %#x / page %#x\n", why,
-+	    sweet_gpu_bo_count(), far32, mask, page);
-+	for (uint32_t i = 0; ; i++) {
++	printf("SWEET GPU: %s: searching the buffers of the last two submissions for %#x / %#x / page %#x\n", why,
++	    far32, mask, page);
++	for (uint32_t gen = 0; gen < sweet_gpu_bo_gens() && hits < BO_SCAN_HITS; gen++) {
++		uint32_t nbo = sweet_gpu_bo_count(gen);
++		if (nbo == 0) {
++			continue;
++		}
++		printf("SWEET GPU: %s: submission %u: %u buffers\n", why, gen, nbo);
++	for (uint32_t i = 0; i < nbo; i++) {
 +		uint64_t iova, size, kva;
 +		uint32_t n;
 +		const uint32_t *p;
 +
-+		if (!sweet_gpu_bo_at(i, &iova, &size, &kva)) {
++		if (!sweet_gpu_bo_at(gen, i, &iova, &size, &kva)) {
 +			break;
 +		}
 +		buffers++;
@@ -68,13 +75,14 @@ diff --git a/bsd/dev/sweet_a630.c b/bsd/dev/sweet_a630.c
 +					int64_t at = (int64_t)j + k;
 +					ctx[k + 4] = at >= 0 && at < (int64_t)n ? p[at] : 0;
 +				}
-+				printf("SWEET GPU: %s:   BO%u iova %#llx size %#llx dw %u: %08x %08x %08x %08x "
-+				    "[%08x] %08x %08x %08x %08x\n", why, i, (unsigned long long)iova,
++				printf("SWEET GPU: %s:   [%u]BO%u iova %#llx size %#llx dw %u: %08x %08x %08x %08x "
++				    "[%08x] %08x %08x %08x %08x\n", why, gen, i, (unsigned long long)iova,
 +				    (unsigned long long)size, j, ctx[0], ctx[1], ctx[2], ctx[3], ctx[4], ctx[5],
 +				    ctx[6], ctx[7], ctx[8]);
 +			}
 +			hits++;
 +		}
++	}
 +	}
 +	printf("SWEET GPU: %s: %u buffers, %u searched (%llu KiB), %llu KiB skipped (no alias, over 256 KiB "
 +	    "or over budget), %u hits\n", why, buffers, searched, (unsigned long long)(total >> 10),
@@ -85,7 +93,7 @@ diff --git a/bsd/dev/sweet_a630.c b/bsd/dev/sweet_a630.c
   * A translation fault of the CP's context bank 1 (FSR fault bits; bit 10 is a status bit that read 0x400 from
   * boot on hardware and is ignored). Logs it, clears it, and declares the GPU lost: the CP is wedged on the faulting
   * access (the context terminates instead of stalling, but the CP does not recover) and nothing is reset here.
-@@ -2846,6 +2916,7 @@
+@@ -2846,6 +2924,7 @@
  	printf("SWEET GPU: SMMU CB%u FAULT: FSR %#x FAR %#x%08x FSYNR0 %#x\n", CP_CB, fsr,
  	    far_hi, far_lo, gpu_rd(b, SMMU_CB_FSYNR0));
  	sweet_gpu_va_probe(((uint64_t)far_hi << 32) | far_lo);
@@ -96,72 +104,82 @@ diff --git a/bsd/dev/sweet_a630.c b/bsd/dev/sweet_a630.c
 diff --git a/iokit/Kernel/arm/SweetAdreno.cpp b/iokit/Kernel/arm/SweetAdreno.cpp
 --- a/iokit/Kernel/arm/SweetAdreno.cpp
 +++ b/iokit/Kernel/arm/SweetAdreno.cpp
-@@ -54,6 +54,8 @@
+@@ -54,6 +54,9 @@
  bool sweet_gpu_check_fault(void);
  void sweet_gpu_cache_sync(void *va, size_t len);
  void sweet_gpu_ib_tail(uint64_t iova, const uint32_t *ib, uint32_t size_dw);
-+uint32_t sweet_gpu_bo_count(void);
-+bool sweet_gpu_bo_at(uint32_t i, uint64_t *iova, uint64_t *size, uint64_t *kva);
++uint32_t sweet_gpu_bo_gens(void);
++uint32_t sweet_gpu_bo_count(uint32_t gen);
++bool sweet_gpu_bo_at(uint32_t gen, uint32_t i, uint64_t *iova, uint64_t *size, uint64_t *kva);
  uint32_t sweet_gpu_submit(const uint64_t *ib_iova, const uint32_t *ib_dwords, unsigned count);
  bool sweet_gpu_fence_done(uint32_t fence);
  uint32_t sweet_gpu_fence_last(void);
-@@ -74,6 +76,36 @@
+@@ -74,6 +77,44 @@
  #define IOVA_UNSET              0
  #define GPU_PAGE                0x1000ull       /* SMMU granule; never PAGE_SIZE (16 KiB) */
  
 +/*
-+ * The buffers of the last submission (iova, size, kernel alias), so that the fault print in sweet_a630.c can say
-+ * whether an address came from one of them and where inside it (patch 1136). One table for all clients, replaced
-+ * by every submission: the GPU address space is single-tenant and the fault is raised while the last submission
-+ * runs. Surface-backed BOs have no alias and are skipped (they are images, not command streams).
++ * The buffers of the last two submissions (iova, size, kernel alias), so that the fault print in sweet_a630.c can
++ * say whether an address came from one of them and where inside it (patch 1136). One table for all clients: the
++ * GPU address space is single-tenant. Two generations, because submissions can be pipelined: the CP can fault on
++ * the submission that was queued before the newest one, and the fault print must not have to guess which.
++ * Surface-backed BOs have no alias and are skipped (they are images, not command streams).
 + */
 +#define BO_TAB                  128
++#define BO_TAB_GEN              2
 +static struct {
 +	uint64_t iova, size, kva;
-+} gBoTab[BO_TAB];
-+static uint32_t gBoTabCount;
++} gBoTab[BO_TAB_GEN][BO_TAB];
++static uint32_t gBoTabCount[BO_TAB_GEN];
 +
 +uint32_t
-+sweet_gpu_bo_count(void)
++sweet_gpu_bo_gens(void)
 +{
-+	return gBoTabCount;
++	return BO_TAB_GEN;
++}
++
++uint32_t
++sweet_gpu_bo_count(uint32_t gen)
++{
++	return gen < BO_TAB_GEN ? gBoTabCount[gen] : 0;
 +}
 +
 +bool
-+sweet_gpu_bo_at(uint32_t i, uint64_t *iova, uint64_t *size, uint64_t *kva)
++sweet_gpu_bo_at(uint32_t gen, uint32_t i, uint64_t *iova, uint64_t *size, uint64_t *kva)
 +{
-+	if (i >= gBoTabCount) {
++	if (gen >= BO_TAB_GEN || i >= gBoTabCount[gen]) {
 +		return false;
 +	}
-+	*iova = gBoTab[i].iova;
-+	*size = gBoTab[i].size;
-+	*kva = gBoTab[i].kva;
++	*iova = gBoTab[gen][i].iova;
++	*size = gBoTab[gen][i].size;
++	*kva = gBoTab[gen][i].kva;
 +	return true;
 +}
 +
  static IOLock *gClientsLock;           /* only the pid list below; the device lock is sweet_gpu_lock() */
  static struct {
  	int32_t pid;
-@@ -740,6 +772,23 @@
+@@ -740,6 +781,24 @@
  			goto unlock;
  		}
  	}
-+	/* Describe the submission the CP is *executing*: while an older one is still in flight, keep its table, because
-+	 * that is the one a fault will name (any client may submit the draw that faults). */
-+	{
-+		uint32_t last = sweet_gpu_fence_last();
-+		if (gBoTabCount == 0 || last == 0 || sweet_gpu_fence_done(last)) {
-+			gBoTabCount = 0;
-+			for (uint32_t i = 0; i < r->nr_bos; i++) {
-+				if (objs[i]->kva == NULL || objs[i]->size == 0 || gBoTabCount >= BO_TAB) {
-+					continue;
-+				}
-+				gBoTab[gBoTabCount].iova = objs[i]->iova;
-+				gBoTab[gBoTabCount].size = objs[i]->size;
-+				gBoTab[gBoTabCount].kva = (uint64_t)(uintptr_t)objs[i]->kva;
-+				gBoTabCount++;
-+			}
++	/* Age the tables by one submission: generation 0 is the one being queued now, generation 1 the one queued
++	 * before it (the CP may still be running it, and a fault then names its address). */
++	for (uint32_t g = BO_TAB_GEN - 1; g > 0; g--) {
++		gBoTabCount[g] = gBoTabCount[g - 1];
++		for (uint32_t i = 0; i < gBoTabCount[g]; i++) {
++			gBoTab[g][i] = gBoTab[g - 1][i];
 +		}
++	}
++	gBoTabCount[0] = 0;
++	for (uint32_t i = 0; i < r->nr_bos; i++) {
++		if (objs[i]->kva == NULL || objs[i]->size == 0 || gBoTabCount[0] >= BO_TAB) {
++			continue;
++		}
++		gBoTab[0][gBoTabCount[0]].iova = objs[i]->iova;
++		gBoTab[0][gBoTabCount[0]].size = objs[i]->size;
++		gBoTab[0][gBoTabCount[0]].kva = (uint64_t)(uintptr_t)objs[i]->kva;
++		gBoTabCount[0]++;
 +	}
  	{
  		uint32_t at = 0;

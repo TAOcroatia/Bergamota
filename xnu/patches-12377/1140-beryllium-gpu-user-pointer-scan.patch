@@ -1,9 +1,25 @@
 diff --git a/bsd/dev/sweet_a630.c b/bsd/dev/sweet_a630.c
-index 080703b..3b8763b 100644
+index 080703b..7e31964 100644
 --- a/bsd/dev/sweet_a630.c
 +++ b/bsd/dev/sweet_a630.c
-@@ -3044,6 +3044,102 @@ sweet_gpu_a2d_probe(uint64_t far)
- 	a2d_place("dst flag", dflag, dflagpitch, 0, far);
+@@ -2552,6 +2552,7 @@ extern uint32_t sweet_gpu_bo_count(uint32_t gen);
+ extern bool sweet_gpu_bo_at(uint32_t gen, uint32_t i, uint64_t *iova, uint64_t *size, uint64_t *kva,
+     uint64_t *pa, uint64_t *palen);
+ void sweet_gpu_report(const char *why);
++void sweet_gpu_ptr_search(const char *why);
+ 
+ static bool
+ gvm_init(void)
+@@ -3071,6 +3072,7 @@ sweet_gpu_check_fault(void)
+ 	sweet_gpu_va_probe(((uint64_t)far_hi << 32) | far_lo);
+ 	sweet_gpu_va_physical(((uint64_t)far_hi << 32) | far_lo);
+ 	sweet_gpu_bo_search("GPU FAULT (SMMU)", ((uint64_t)far_hi << 32) | far_lo);
++	sweet_gpu_ptr_search("GPU FAULT (SMMU)");
+ 	gpu_wr(b, SMMU_CB_FSR, fsr);
+ 	if (!a630_dev.lost) {
+ 		a630_dev.hangs++;
+@@ -3372,6 +3374,101 @@ sweet_gpu_ib_addresses(const char *why)
+ 	}
  }
  
 +/*
@@ -21,7 +37,6 @@ index 080703b..3b8763b 100644
 +	return v >= 0x100000000ull && v < 0x8000000000ull;
 +}
 +
-+void sweet_gpu_ptr_search(const char *why);
 +void
 +sweet_gpu_ptr_search(const char *why)
 +{
@@ -103,13 +118,5 @@ index 080703b..3b8763b 100644
 +}
 +
  /*
-  * A translation fault of the CP's context bank 1 (FSR fault bits; bit 10 is a status bit that read 0x400 from
-  * boot on hardware and is ignored). Logs it, clears it, and declares the GPU lost: the CP is wedged on the faulting
-@@ -3071,6 +3167,7 @@ sweet_gpu_check_fault(void)
- 	sweet_gpu_va_probe(((uint64_t)far_hi << 32) | far_lo);
- 	sweet_gpu_va_physical(((uint64_t)far_hi << 32) | far_lo);
- 	sweet_gpu_bo_search("GPU FAULT (SMMU)", ((uint64_t)far_hi << 32) | far_lo);
-+	sweet_gpu_ptr_search("GPU FAULT (SMMU)");
- 	gpu_wr(b, SMMU_CB_FSR, fsr);
- 	if (!a630_dev.lost) {
- 		a630_dev.hangs++;
+  * Find the fault address in the kept IB1 (Bergamota diagnosis): no register and no BO explains the SMMU FAR,
+  * so either the CP fetched the value from the command stream or it never appears in one. A type-7 packet is a

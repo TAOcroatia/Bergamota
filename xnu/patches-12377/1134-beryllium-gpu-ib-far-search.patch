@@ -1,0 +1,146 @@
+diff --git a/bsd/dev/sweet_a630.c b/bsd/dev/sweet_a630.c
+--- a/bsd/dev/sweet_a630.c
++++ b/bsd/dev/sweet_a630.c
+@@ -2939,8 +2939,8 @@
+ 	}
+ 	/* CP_IB1_REM_SIZE counts dwords left, so where it stopped is size - rem */
+ 	pos = g_last_ib.size_dw > rem ? g_last_ib.size_dw - rem : 0;
+-	lo = pos > 32 ? pos - 32 : 0;
+-	hi = pos + 32;
++	lo = pos > 96 ? pos - 96 : 0;
++	hi = pos + 96;
+ 	if (hi > g_last_ib.size_dw) {
+ 		hi = g_last_ib.size_dw;
+ 	}
+@@ -2975,6 +2975,121 @@
+ }
+ 
+ /*
++ * Address-bearing packets of the kept IB1 (Bergamota diagnosis): the CP position is not causal -- it stops
++ * wherever it happens to be when the draw unit faults (three captures stopped at a mid-IB 2D blit setup and at
++ * the very end of the IB). What is causal is a packet that programmed a base address, so walk the whole kept IB
++ * as a packet stream and print every packet that carries a 32-bit operand in the client VA window
++ * (0x80000000-0xff000000, 128-byte aligned). State packets (CP_LOAD_STATE6) and type4 register writes carry
++ * these inline, which is why no register readback and no 64-bit-aligned scan finds them.
++ */
++#define IB_ADDR_MAX_PKTS 40
++
++static void
++sweet_gpu_ib_addresses(const char *why)
++{
++	unsigned printed = 0;
++	uint32_t i = g_last_ib.from_dw;
++
++	if (g_last_ib.count == 0) {
++		return;
++	}
++	printf("SWEET GPU: %s: packets of IB1 %#llx (%u dw) that carry a client VA\n", why,
++	    (unsigned long long)g_last_ib.iova, g_last_ib.size_dw);
++	while (i < g_last_ib.size_dw && printed < IB_ADDR_MAX_PKTS) {
++		uint32_t h = g_last_ib.d[i - g_last_ib.from_dw];
++		uint32_t type = h >> 28;
++		uint32_t cnt, reg = 0;
++		if (type == 7) {
++			cnt = h & 0x3fff;
++		} else if (type == 4) {
++			cnt = h & 0x7f;
++			reg = (h >> 8) & 0x7ffff;
++		} else {
++			i++;
++			continue;
++		}
++		if (cnt > g_last_ib.size_dw - i - 1) {
++			cnt = g_last_ib.size_dw - i - 1;        /* a truncated tail: stop at the end of what we kept */
++		}
++		int hit = 0;
++		for (uint32_t k = 1; k <= cnt; k++) {
++			uint32_t v = g_last_ib.d[i + k - g_last_ib.from_dw];
++			if (v >= 0x80000000u && v < 0xff000000u && (v & 0x7f) == 0) {
++				hit = 1;
++			}
++		}
++		if (hit) {
++			printf("SWEET GPU: %s: IB1+%#05x: %08x %s %s%s%u (%u dw)%s\n", why, i, h,
++			    type == 7 ? "type7" : "type4", sweet_pm4_name(h), type == 4 ? "reg " : "op ",
++			    type == 4 ? reg : ((h >> 16) & 0x7f), cnt,
++			    "" );
++			for (uint32_t k = 1; k <= cnt && k <= 8; k++) {
++				uint32_t v = g_last_ib.d[i + k - g_last_ib.from_dw];
++				if (v >= 0x80000000u && v < 0xff000000u && (v & 0x7f) == 0) {
++					printf("SWEET GPU: %s:   +%u = %08x\n", why, k, v);
++				}
++			}
++			printed++;
++		}
++		i += 1 + cnt;
++	}
++	if (printed == 0) {
++		printf("SWEET GPU: %s: no packet of the kept IB1 carries a client VA\n", why);
++	}
++}
++
++/*
++ * Find the fault address in the kept IB1 (Bergamota diagnosis): no register and no BO explains the SMMU FAR,
++ * so either the CP fetched the value from the command stream or it never appears in one. A type-7 packet is a
++ * 1-dword header followed by an arbitrary payload, so an address operand sits on either parity -- a
++ * 64-bit-aligned scan misses roughly half of them. Match the exact value, the value with its low 7 bits
++ * cleared (every observed FAR is 128-byte aligned) and the containing page, then print the enclosing packet so
++ * the writer is named.
++ */
++#define IB_SEARCH_HITS_MAX 8
++
++static void
++sweet_gpu_ib_search(const char *why, uint64_t far)
++{
++	uint32_t far32 = (uint32_t)far;
++	uint32_t far_page = far32 & ~0xfffu;
++	unsigned hits = 0;
++
++	if (g_last_ib.count == 0 || far32 == 0) {
++		return;
++	}
++	for (uint32_t i = g_last_ib.from_dw; i < g_last_ib.size_dw && hits < IB_SEARCH_HITS_MAX; i++) {
++		uint32_t v = g_last_ib.d[i - g_last_ib.from_dw];
++		if (v != far32 && (v & ~0x7fu) != (far32 & ~0x7fu) && (far_page == 0 || (v & ~0xfffu) != far_page)) {
++			continue;
++		}
++		unsigned back = 0;
++		uint32_t h = 0, at = 0;
++		for (back = 0; back < 64 && back <= i - g_last_ib.from_dw; back++) {
++			h = g_last_ib.d[i - back - g_last_ib.from_dw];
++			if ((h >> 28) == 7 || (h >> 28) == 4) {
++				at = i - back;
++				break;
++			}
++		}
++		if (back >= 64 || back > i - g_last_ib.from_dw) {
++			printf("SWEET GPU: %s: FAR %#x found in IB1 at dword %u (no packet header within %u dwords)\n",
++			    why, far32, i, back);
++		} else {
++			printf("SWEET GPU: %s: FAR %#x found in IB1 at dword %u (parity %u, %u dwords after the header) "
++			    "in packet at IB1+%#05x: %08x %s %s %u\n", why, far32, i, i & 1, i - at, at, h,
++			    (h >> 28) == 7 ? "type7" : "type4", sweet_pm4_name(h),
++			    (h >> 28) == 7 ? ((h >> 16) & 0x7f) : ((h >> 8) & 0x7ffff));
++		}
++		hits++;
++	}
++	if (hits == 0) {
++		printf("SWEET GPU: %s: FAR %#x is not in the kept IB1 (%u dwords, saved from %u)\n", why, far32,
++		    g_last_ib.count, g_last_ib.from_dw);
++	}
++}
++
++/*
+  * Read-only state dump (docs/GPU_KERNEL.md, SWEET_GPU_SEL_DEBUG). GMU, gpucc and SMMU words are always read
+  * (CX is up); the GPU core is only read when the GX GDSC and the gfx3d clock are on, so a collapsed GX
+  * produces numbers instead of a bus hang. Index meaning is in sweet_adreno_abi.h.
+@@ -3111,6 +3226,9 @@
+ 	}
+ 	if (w[0] & 1) {
+ 		sweet_gpu_ib_tail_print(why, w[37]);
++		/* SMMU CB_FAR (w[20] low, w[21] high): the address that faulted, matched against the kept IB1 */
++		sweet_gpu_ib_search(why, ((uint64_t)w[21] << 32) | w[20]);
++		sweet_gpu_ib_addresses(why);
+ 	}
+ 	sweet_log_sync();
+ }

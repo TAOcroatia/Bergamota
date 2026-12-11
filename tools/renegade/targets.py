@@ -4,7 +4,10 @@
 
 ios26  iOS 26.6.2 (23G90) for iPhone12,1 (iPhone 11, N104AP): docs/IOS26_FEASIBILITY.md. 26.7.1 is OTA-only
        (payloadv2 archives, no disk images), so the first root is built from the newest IPSW.
-       Boot it with an ADT made by `tools/mkadt.py --identity n104ap` (same target-type, N104).
+       Boot it with an ADT made by `tools/mkadt.py --identity n104ap --highmem` (same target-type, N104):
+       WITHOUT --highmem the ADT says /chosen dram-base 0x9f800000 dram-size 0xf800000 (248 MB) and the kernel
+       dies before it prints anything (Enxerto stays on "starting iOS"). Every working image so far was packed
+       with the ADT dumped from a live boot, which is what this profile points at.
 ios18  iOS 18.7.8 (22H352) for iPhone11,8 (iPhone XR, N841AP), booted with the iPhone X ADT (D22AP).
 """
 import os
@@ -18,7 +21,7 @@ TARGETS = {
         work='research/ios26',
         board='N104',        # EventTimingProfiles/<board>.*.plist shipped in the root
         adt_target='N104',   # ADT target-type the kernel reports (mkadt --identity n104ap)
-        adt='enxerto/out/beryllium-n104-2x.adt'),
+        adt='research/ios26/adt-running-wlan-20261208.adt'),
     'ios18': dict(
         device='iPhone11,8', version='18.7.8', build='22H352',
         dmgs=('094-31934-020.dmg.aea', '094-32062-020.dmg.aea', '094-32850-020.dmg'),

@@ -196,6 +196,10 @@ def build(kernel_path, adt_path, cmdline, ramdisk_path=None, compress=False, img
         adt_blob = add_img4_nodes(adt_blob)
     # The ADT decides where the kernel's RAM is (mkadt.py --highmem).
     PHYS_BASE, MEM_SIZE = adt_dram(adt_blob)
+    if MEM_SIZE < 0x80000000:
+        print("mkpayload: warning: %s gives the kernel %d MB at %#x; without --highmem mkadt puts the low bank "
+              "there and the phone dies before it prints anything (use an ADT with dram-base 0x100000000)"
+              % (adt_path, MEM_SIZE >> 20, PHYS_BASE), file=sys.stderr)
     pieces = [(s['vmaddr'], s['vmsize'], buf[s['fileoff']:s['fileoff'] + s['filesize']]) for s in segs]
     ramdisk = None
     if ramdisk_path:

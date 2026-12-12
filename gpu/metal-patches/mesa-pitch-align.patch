@@ -1,0 +1,32 @@
+diff --git a/patches/mesa-26.2/ios-pitch-align.patch b/patches/mesa-26.2/ios-pitch-align.patch
+new file mode 100644
+index 0000000..7391550
+--- /dev/null
++++ b/patches/mesa-26.2/ios-pitch-align.patch
+@@ -0,0 +1,26 @@
++--- a/src/freedreno/fdl/fd6_layout.c
+++++ b/src/freedreno/fdl/fd6_layout.c
++@@ -218,8 +218,21 @@
++    if (explicit_layout) {
++       offset = explicit_layout->offset;
++       layout->pitch0 = explicit_layout->pitch;
++-      if (align(layout->pitch0, 1 << layout->pitchalign) != layout->pitch0)
++-         return false;
+++      if (align(layout->pitch0, 1 << layout->pitchalign) != layout->pitch0) {
+++         /* Bergamota (iOS/Metal): an IOSurface's pitch is decided by another producer, and 64-byte
+++          * alignment is all that linear sampling needs -- the 16x4 gmem-store alignment above is
+++          * only needed when the GPU renders into the image. Apple's pitches are 64-byte aligned but
+++          * not always 128 for formats wider than 32 bits, and refusing those made every icon and
+++          * widget surface fall back to a CPU copy. PITCHALIGN in the descriptor only constrains the
+++          * pitch of mip levels, so lower it to 64 for single-level imports.
+++          */
+++         if (layout->tile_mode == TILE6_LINEAR && params->mip_levels == 1 &&
+++             !(layout->pitch0 & 63)) {
+++            layout->pitchalign = 6;
+++         } else {
+++            return false;
+++         }
+++      }
++    }
++ 
++    uint32_t ubwc_width0 = params->width0;

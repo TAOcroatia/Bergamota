@@ -1,5 +1,5 @@
 diff --git a/inject/bgmtl_inject.m b/inject/bgmtl_inject.m
-index 5221bb1..1f9846b 100644
+index 5221bb1..c2316ce 100644
 --- a/inject/bgmtl_inject.m
 +++ b/inject/bgmtl_inject.m
 @@ -11,7 +11,7 @@
@@ -96,7 +96,21 @@ index 5221bb1..1f9846b 100644
  }
  
  // backboardd: the stricter watchdog (see the header)
-@@ -273,6 +308,19 @@ watchdog(void *arg)
+@@ -250,6 +285,13 @@ watchdog_bb(void *arg)
+       // on a quiet boot and over 60 s with another process compiling; a lost GPU still trips at once (above)
+       if (!g_completed && g_first_commit_t && t >= g_first_commit_t + 180)
+          trip("no command buffer completed within 180 s of the first commit");
++      // A compositor whose command buffers keep failing and never complete again is frozen with nothing on screen: trip so
++      // launchd restarts backboardd stock (a visible respring) instead of leaving the panel on its last frame.
++      if (g_failures >= 5) {
++         time_t now = time(NULL);
++         if (g_last_ok && now - g_last_ok >= 20)
++            trip("5 failed command buffers, no completion in 20 s");
++      }
+       if (g_completed && !healthy_at)
+          healthy_at = t + 10;
+       if (healthy_at && t == healthy_at && g_failures == 0) {
+@@ -273,6 +315,19 @@ watchdog(void *arg)
           write_state(0, 1);
           ilog("alive for 15 s: dead-man counter reset");
        }
@@ -116,7 +130,42 @@ index 5221bb1..1f9846b 100644
     }
     return NULL;
  }
-@@ -483,6 +531,9 @@ bgmtl_inject_init(void)
+@@ -317,6 +372,26 @@ bb_init(void)
+    char word[32] = "";
+    if (fscanf(a, "%31s", word) == 1 && !strcmp(word, "crashtest")) crashtest = 1;
+    fclose(a);
++   // One strike per boot. A dead-man trip writes bgmtl-bb.off, but a crash (a wrong selector, a QuartzCore assert) does not;
++   // launchd would then restart backboardd with the arm file still there and crash it again until the system does a userspace
++   // reboot. The previous armed launch leaves alive=0 in the state file until its first command buffer completes and it is
++   // declared healthy (alive=1), so a second attempt is refused for the rest of this boot. A healthy launch may be restarted.
++   {
++      char boot[80] = "";
++      int alive = 0;
++      FILE *s = fopen(F_BB_STATE, "r");
++      if (s) {
++         if (fscanf(s, "alive=%d boot=%79s", &alive, boot) < 2) alive = 0;
++         fclose(s);
++      }
++      if (!alive && boot[0] && !strcmp(boot, boot_id())) {
++         ilog("backboardd: the previous Metal launch this boot never became healthy: staying stock this boot");
++         FILE *o = fopen(F_BB_OFF, "w");
++         if (o) { fprintf(o, "the previous Metal launch this boot never became healthy\n"); fclose(o); }
++         return;
++      }
++      bb_state(0);
++   }
+    unsigned minor = 0;
+    int st = bgmtl_gpu_state(&minor);
+    if (st != 1) { ilog("backboardd: GPU state %d (1 = ready): stock", st); return; }
+@@ -368,6 +443,7 @@ bb_init(void)
+    add(dev);
+    g_registered = 1;
+    ilog("backboardd: Chlorophyll device registered (kernel ABI minor %u)%s", minor, crashtest ? ", CRASHTEST armed" : "");
++   g_last_ok = time(NULL);   // the watchdog's stall test has a clock before the first completion
+    pthread_t th;
+    pthread_create(&th, NULL, watchdog_bb, (void *)(intptr_t)crashtest);
+    pthread_detach(th);
+@@ -483,6 +559,9 @@ bgmtl_inject_init(void)
        g_registered = 1;
        ilog("%s: BGMTLDevice registered in this process (kernel ABI minor %u)", [bid UTF8String], minor);
        atexit(clean_exit);

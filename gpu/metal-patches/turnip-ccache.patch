@@ -1,5 +1,5 @@
 diff --git a/turnip/build-turnip.sh b/turnip/build-turnip.sh
-index 68f4b48..26c5c2b 100755
+index 68f4b48..2268751 100755
 --- a/turnip/build-turnip.sh
 +++ b/turnip/build-turnip.sh
 @@ -25,7 +25,7 @@ mkdir -p "$D"
@@ -7,7 +7,7 @@ index 68f4b48..26c5c2b 100755
  if [ ! -d mesa ]; then
    git clone -q --shared "$MESA" mesa
 -  for p in air-frontend ir3-round-default ir3-ssbo-subdword ir3-context-error-return ir3-disk-cache-macho turnip-ios; do
-+  for p in air-frontend ir3-round-default ir3-ssbo-subdword ir3-context-error-return ir3-disk-cache-macho turnip-ios ios-desc-log ios-blit-log turnip-recover; do
++  for p in air-frontend ir3-round-default ir3-ssbo-subdword ir3-context-error-return ir3-disk-cache-macho turnip-ios ios-desc-log ios-blit-log turnip-recover ios-pitch-align; do
      git -C mesa apply "$HERE/patches/mesa-26.2/$p.patch"
    done
    mkdir -p mesa/src/compiler/air

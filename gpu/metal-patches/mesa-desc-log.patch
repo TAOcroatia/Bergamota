@@ -1,19 +1,19 @@
 diff --git a/patches/mesa-26.2/ios-desc-log.patch b/patches/mesa-26.2/ios-desc-log.patch
 new file mode 100644
-index 0000000..587cb1e
+index 0000000..4502aa0
 --- /dev/null
 +++ b/patches/mesa-26.2/ios-desc-log.patch
-@@ -0,0 +1,394 @@
+@@ -0,0 +1,395 @@
 +diff --git a/src/freedreno/fdl/fd6_view.cc b/src/freedreno/fdl/fd6_view.cc
 +--- a/src/freedreno/fdl/fd6_view.cc
 ++++ b/src/freedreno/fdl/fd6_view.cc
-+@@ -11,6 +11,53 @@
++@@ -11,6 +11,54 @@
 + #include "freedreno_layout.h"
 + #include "fd6_format_table.h"
 + 
 ++/* ios-desc-log: Bergamota diagnostic. A texture/image descriptor is the last place a GPU address is made below
 ++ * the Vulkan API, so a descriptor whose base/flag address is outside the kernel's GPU address range
-++ * (client VA 0x80000000-0x100000000, in practice < 0x82000000) is a CPU pointer that leaked into the GPU.
+++ * (client VA 0x80000000-0x100000000) is a CPU pointer that leaked into the GPU.
 ++ * Logs to /private/var/tmp/tu-desc.log; the per-view line only with /private/var/tmp/tu-desc.on. */
 ++#include <fcntl.h>
 ++#include <stdarg.h>
@@ -51,7 +51,8 @@ index 0000000..587cb1e
 ++}
 ++
 ++#define IOS_VA_LO 0x80000000ull
-++#define IOS_VA_HI 0x82000000ull
+++#define IOS_VA_HI 0x100000000ull    /* the whole client window: BOs are first-fit from IOS_VA_LO, and a process
+++                                     * that allocates enough reaches past an arbitrary 0x82000000 */
 ++static int
 ++ios_va_bad(uint64_t va)
 ++{

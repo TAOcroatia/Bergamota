@@ -1,0 +1,13 @@
+diff --git a/src/bgmtl.m b/src/bgmtl.m
+index 7b6e86e..084ab2c 100644
+--- a/src/bgmtl.m
++++ b/src/bgmtl.m
+@@ -1995,7 +1995,7 @@ bg_bind_sampler(BGMTLCommandBuffer *cb, unsigned stage, NSUInteger index, id sam
+       if (plane == 0 && IOSurfaceGetPlaneCount(sf) <= 1) {
+          _tex = chl_texture_from_iosurface([device chl], &_desc, (int)IOSurfaceGetID(sf), why, sizeof(why));
+          static unsigned refusals;   // the first few refused imports, in bgmtl.log (which surfaces are copied instead)
+-         if (!_tex && __atomic_add_fetch(&refusals, 1, __ATOMIC_RELAXED) <= 8) {
++         if (!_tex && __atomic_add_fetch(&refusals, 1, __ATOMIC_RELAXED) <= 64) {
+             char line[640];
+             snprintf(line, sizeof(line), "IOSurface %u (%ux%u fmt %lu) copied, not imported: %s", IOSurfaceGetID(sf), _desc.width,
+                      _desc.height, (unsigned long)[d pixelFormat], why);

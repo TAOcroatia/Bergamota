@@ -28,7 +28,7 @@ index 20572ec..201cbb1 100644
     cb->dev->vk.vkCmdBindIndexBuffer(cb->cb, index_buffer->vk, index_offset, mtl_index_type ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
     cb->dev->vk.vkCmdDrawIndexed(cb->cb, index_count, instances ? instances : 1, 0, base_vertex, base_instance);
 diff --git a/air/chl_vk.c b/air/chl_vk.c
-index 36589da..dbd2788 100644
+index 36589da..3493fde 100644
 --- a/air/chl_vk.c
 +++ b/air/chl_vk.c
 @@ -43,6 +43,10 @@ typedef struct VkPipelineShaderStageNirCreateInfoMESA {
@@ -88,7 +88,7 @@ index 36589da..dbd2788 100644
        d->inflight_head = cb->next_inflight;
        if (!d->inflight_head)
           d->inflight_tail = NULL;
-@@ -884,7 +900,35 @@ chl_buffer_create(struct chl_device *d, size_t size, char *why, size_t why_size)
+@@ -884,7 +900,36 @@ chl_buffer_create(struct chl_device *d, size_t size, char *why, size_t why_size)
  
  void *chl_buffer_contents(struct chl_buffer *b) { return b->map; }
  size_t chl_buffer_length(const struct chl_buffer *b) { return b->size; }
@@ -96,11 +96,12 @@ index 36589da..dbd2788 100644
 +
 +/* Diagnostic for the SpringBoard SMMU fault: a CPU pointer used as a GPU address. Logs (once per unique
 + * address, into /private/var/tmp/chl-addr.log) any buffer/texture device address that is not inside the
-+ * kernel's client VA range, which in practice is the first few MB after 0x80000000 (the kernel's iova
-+ * allocator is first-fit from there; the highest seen is 0x81xxxxxx). A clean hit means a CPU pointer
-+ * leaked into a descriptor; no hit means the fault is a miscompiled offset. */
++ * kernel's client VA range, 0x80000000-0x100000000 (the kernel's iova allocator is first-fit from the
++ * low end but a process that allocates enough reaches well past the old 32 MB guess; the highest seen is
++ * 0x84xxxxxx). A clean hit means a CPU pointer leaked into a descriptor; no hit means the fault is a
++ * miscompiled offset. */
 +#define CHL_VA_LO 0x80000000ull
-+#define CHL_VA_HI 0x82000000ull
++#define CHL_VA_HI 0x100000000ull
 +static void
 +chl_addr_check(const char *what, uint64_t addr)
 +{
@@ -125,7 +126,7 @@ index 36589da..dbd2788 100644
  
  /* ---------------------------------------------------------------------------------------------------------------------
   * Textures
-@@ -1095,6 +1139,10 @@ chl_texture_create(struct chl_device *d, const struct chl_texture_desc *desc, ch
+@@ -1095,6 +1140,10 @@ chl_texture_create(struct chl_device *d, const struct chl_texture_desc *desc, ch
        return NULL;
     }
     t->view = make_view(t, view_type(t->type), 0, mips, 0, layers, true);
@@ -136,7 +137,7 @@ index 36589da..dbd2788 100644
     transition_new_image(d, t);
     return t;
  }
-@@ -1147,6 +1195,7 @@ chl_texture_from_iosurface(struct chl_device *d, const struct chl_texture_desc *
+@@ -1147,6 +1196,7 @@ chl_texture_from_iosurface(struct chl_device *d, const struct chl_texture_desc *
        sbo_give_back(pfd, &sb);
        return NULL;
     }
@@ -144,7 +145,7 @@ index 36589da..dbd2788 100644
     /* Client memory (another process's pages, CoreUI's icon images among them): the kernel maps it read-only and with no
      * scratch tail after it, and the GPU's texture and tile fetches read past an image's last row, into the unmapped guard
      * page after every BO (SMMU faults while SpringBoard drew icons, 2026-10-26). Such a surface is copied instead
-@@ -1175,6 +1224,7 @@ chl_texture_from_iosurface(struct chl_device *d, const struct chl_texture_desc *
+@@ -1175,6 +1225,7 @@ chl_texture_from_iosurface(struct chl_device *d, const struct chl_texture_desc *
     t->width = w, t->height = h, t->depth = 1, t->levels = 1, t->layers = 1, t->samples = 1;
     t->usage = desc->usage ? desc->usage : (CHL_USAGE_SHADER_READ | CHL_USAGE_RENDER_TARGET);
     t->surface_handle = sb.handle;
@@ -152,7 +153,7 @@ index 36589da..dbd2788 100644
     memcpy(t->swizzle, desc->swizzle, 4);
     VkFormatProperties fp;
     d->vk.vkGetPhysicalDeviceFormatProperties(d->pd, f->vk, &fp);
-@@ -1272,6 +1322,7 @@ chl_texture_view(struct chl_texture *parent, unsigned pixel_format, unsigned typ
+@@ -1272,6 +1323,7 @@ chl_texture_view(struct chl_texture *parent, unsigned pixel_format, unsigned typ
     obj_retain(&root->o);
     v->parent = root;
     v->image = root->image;
@@ -160,7 +161,7 @@ index 36589da..dbd2788 100644
     v->fmt = f;
     v->vkfmt = f->vk;
     v->type = type;
-@@ -2141,6 +2192,7 @@ flush_bindings(struct chl_cmdbuf *cb, VkPipelineBindPoint bp, const struct chl_l
+@@ -2141,6 +2193,7 @@ flush_bindings(struct chl_cmdbuf *cb, VkPipelineBindPoint bp, const struct chl_l
           VkDeviceSize range = b->size - aligned;
           if (t == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER && range > d->props.limits.maxUniformBufferRange)
              range = d->props.limits.maxUniformBufferRange;
@@ -168,7 +169,7 @@ index 36589da..dbd2788 100644
           bi[nw] = (VkDescriptorBufferInfo){ b->vk, aligned, range };
           w[nw].pBufferInfo = &bi[nw];
           push[stage * 32 + n] = (uint32_t)(off - aligned);
-@@ -2153,8 +2205,10 @@ flush_bindings(struct chl_cmdbuf *cb, VkPipelineBindPoint bp, const struct chl_l
+@@ -2153,8 +2206,10 @@ flush_bindings(struct chl_cmdbuf *cb, VkPipelineBindPoint bp, const struct chl_l
              level = tx && l->level[i] >= tx->levels ? tx->levels - 1 : l->level[i];
           }
           VkImageView v = VK_NULL_HANDLE;

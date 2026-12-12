@@ -24,7 +24,9 @@ env:
 
 jobs:
   build:
-    runs-on: macos-26-intel
+    # macos-26 (arm64): the Intel pool's Homebrew hangs (two runs, 48828855261 and 48942716317, sat in
+    # "brew install" for 3 h and 20 min; the arm64 kernel job ran the same brew line fine in 8 min).
+    runs-on: macos-26
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
@@ -58,6 +60,7 @@ jobs:
           # ccache hashes `xcrun` for CCACHE_COMPILERCHECK=content, which does not change when Xcode does,
           # so the toolchain goes into the cache key instead
           echo "XCODE_VER=$(xcodebuild -version | head -1 | tr ' ' '-')" >> "$GITHUB_ENV"
+          xcodebuild -version | head -1
           xcrun --sdk iphoneos --show-sdk-path
           xcrun -sdk iphoneos metal --version 2>&1 | head -1
 

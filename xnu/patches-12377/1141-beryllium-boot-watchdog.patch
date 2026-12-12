@@ -110,10 +110,10 @@ index a627530..94c09fa 100644
  	sweet_a630_probe();	/* sweetgpu=N, beryllium only, off by default */
 diff --git a/bsd/dev/sweet_wdt.c b/bsd/dev/sweet_wdt.c
 new file mode 100644
-index 0000000..81c889f
+index 0000000..084636e
 --- /dev/null
 +++ b/bsd/dev/sweet_wdt.c
-@@ -0,0 +1,189 @@
+@@ -0,0 +1,191 @@
 +/*
 + * SWEET boot watchdog (beryllium): reset the SoC if userspace never comes up.
 + *
@@ -238,10 +238,12 @@ index 0000000..81c889f
 +		if (sweet_reboot_select(swd_mode) == 0) {
 +			(void)sweet_reboot_restart(0);
 +		}
-+		/* sweet_reboot_restart only returns when nothing reset the board. */
++		/* sweet_reboot_restart only returns when nothing reset the board: park the thread instead of
++		 * terminating it (thread_terminate is not visible to bsd/dev builds) and stay quiet. */
 +		printf("SWEET WDT: the reset path returned; watchdog stopped\n");
-+		(void)thread_terminate(current_thread());
-+		thread_block(THREAD_CONTINUE_NULL);
++		for (;;) {
++			(void)tsleep(&chan, PZERO, "sweetwd", 600 * hz);
++		}
 +	}
 +}
 +

@@ -39,8 +39,17 @@ jobs:
           for p in gpu/metal-patches/*.patch; do git -C gpu/metal apply "$GITHUB_WORKSPACE/$p"; done
 
       - name: Deps (brew bison/glslang/pkg-config/ccache + python venv)
+        timeout-minutes: 20
         run: |
-          brew install bison glslang pkg-config ccache >/dev/null 2>&1 || true
+          # Homebrew can sit for hours (a lock, or a slow network) and the step has no output to show it:
+          # run 48828855261 stayed here from 16:47 until the job's 180-minute timeout. Bound it, both with
+          # a per-command alarm and with the step timeout above.
+          export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 HOMEBREW_NO_ENV_HINTS=1
+          perl -e 'alarm 480; exec @ARGV' brew install bison glslang pkg-config ccache >/dev/null 2>&1 \
+            || echo "brew install did not finish cleanly"
+          for t in bison glslangValidator pkg-config ccache; do
+            printf '%-16s %s\n' "$t" "$(command -v "$t" || echo MISSING)"
+          done
           mkdir -p "$GPU_METAL_WORK"
           python3 -m venv "$GPU_METAL_WORK/venv"
           "$GPU_METAL_WORK/venv/bin/pip" install --quiet meson ninja mako pyyaml packaging

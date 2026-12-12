@@ -124,6 +124,27 @@ jobs:
           path: ${{ env.CCACHE_DIR }}
           key: ${{ steps.ccache.outputs.cache-primary-key }}
 
+      # The on-device test tools (screenshots, synthetic touch) were installed live on the phone, not put in the
+      # root image, so a userdata reflash loses them and they can only be built on a Mac. Build them here.
+      - name: Phone tools (sweetshot, sweettouch)
+        if: always()
+        run: |
+          mkdir -p out/tools
+          xcrun -sdk iphoneos clang -arch arm64e -mios-version-min=18.0 -O2 -fobjc-arc -framework Foundation \
+            -framework CoreGraphics -framework ImageIO -framework IOSurface -framework QuartzCore \
+            tools/sweetnet/sweetshot.m -o out/tools/sweetshot
+          xcrun -sdk iphoneos clang -arch arm64e -mios-version-min=18.0 -O2 -Wall -framework CoreFoundation \
+            tools/sweetnet/sweettouch.c -o out/tools/sweettouch
+          xcrun -sdk iphoneos clang -arch arm64e -mios-version-min=18.0 -O2 -Wall tools/sweetnet/sweetopen.m -o out/tools/sweetopen \
+            -framework Foundation || true
+          for t in sweetshot sweettouch; do
+            codesign -s - -f --entitlements tools/sweetnet/touch.entitlements "out/tools/$t"
+            python3 -I tools/renegade/pacstrip.py --sign "out/tools/$t"
+          done
+          [ ! -f out/tools/sweetopen ] || { codesign -s - -f --entitlements tools/sweetnet/uicache.entitlements out/tools/sweetopen
+            python3 -I tools/renegade/pacstrip.py --sign out/tools/sweetopen; }
+          ls -l out/tools
+
       - name: Package artifacts
         if: always()
         run: |

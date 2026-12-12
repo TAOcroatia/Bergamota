@@ -1,0 +1,13 @@
+diff --git a/turnip/build-metal.sh b/turnip/build-metal.sh
+index 8c287fa..69bcdca 100755
+--- a/turnip/build-metal.sh
++++ b/turnip/build-metal.sh
+@@ -14,6 +14,8 @@ CC="xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=18.0 -isysroo
+ OBJC="-O1 -g -fno-objc-arc -Wall -Wno-deprecated-declarations -Wno-unguarded-availability-new"
+ mkdir -p "$OUT"
+ cp -f "$D/build-ios/src/freedreno/vulkan/libchlorophyll.dylib" "$OUT/"
++# the phone gets the stripped dylib; keep the local symbols and their addresses for crash reports
++xcrun nm -n -a "$OUT/libchlorophyll.dylib" > "$OUT/libchlorophyll.nm.txt" 2>/dev/null || true
+ xcrun strip -x "$OUT/libchlorophyll.dylib"
+ cp -f "$D/drm-ios/libdrm.2.arm64e.dylib" "$OUT/libdrm.2.dylib"
+ LIBS=("$OUT/libchlorophyll.dylib" "$OUT/libdrm.2.dylib")

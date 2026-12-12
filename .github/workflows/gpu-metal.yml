@@ -134,7 +134,7 @@ jobs:
             -framework CoreGraphics -framework ImageIO -framework IOSurface -framework QuartzCore \
             tools/sweetnet/sweetshot.m -o out/tools/sweetshot
           xcrun -sdk iphoneos clang -arch arm64e -mios-version-min=18.0 -O2 -Wall -framework CoreFoundation \
-            tools/sweetnet/sweettouch.c -o out/tools/sweettouch
+            -framework IOKit tools/sweetnet/sweettouch.c -o out/tools/sweettouch
           xcrun -sdk iphoneos clang -arch arm64e -mios-version-min=18.0 -O2 -Wall tools/sweetnet/sweetopen.m -o out/tools/sweetopen \
             -framework Foundation || true
           for t in sweetshot sweettouch; do

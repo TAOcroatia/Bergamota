@@ -1,0 +1,88 @@
+diff --git a/inject/bgmtl_inject.m b/inject/bgmtl_inject.m
+index 5221bb1..c4aa9fa 100644
+--- a/inject/bgmtl_inject.m
++++ b/inject/bgmtl_inject.m
+@@ -11,7 +11,7 @@
+ //   5. the device can actually be made (the sandbox may refuse the GPU user client): otherwise the process stays device-less, never half-registered.
+ // Registration is MTLAddDevice(device) in THIS process: MTLCreateSystemDefaultDevice and MTLCopyAllDevices answer ours here, no IOKit service
+ // gets MetalPluginName, no other process sees anything.
+-// While registered a watchdog thread polls the kernel GPU state once a second: LOST, or 3 failed command buffers, writes bgmtl.off and
++// While registered a watchdog thread polls the kernel GPU state once a second: LOST, or 3 failed command buffers in a row (bgmtl.failmax), writes bgmtl.off and
+ // _exit(0)s; the extension then relaunches as stock Metal-less. After 15 s alive the dead-man counter resets.
+ // Everything it does is logged to /private/var/tmp/bgmtl.log.
+ //
+@@ -19,7 +19,7 @@
+ // (bgl-launch has already checked bgmtl-bb.arm, bgmtl-bb.off and that the previous Metal launch became healthy). Here: the device is
+ // registered before QuartzCore creates its render server (which then builds CA::OGL::MetalContext itself), framebuffer and IOSurface
+ // compression and deep framebuffers are turned off (Apple GPU layouts this GPU does not write), and a stricter watchdog runs: GPU
+-// lost, 3 failed command buffers, or no completed command buffer within 180 s of the first commit write bgmtl-bb.off and _exit(0); launchd
++// lost, 3 failed command buffers in a row, or no completed command buffer within 180 s of the first commit write bgmtl-bb.off and _exit(0); launchd
+ // relaunches backboardd and bgl-launch starts it on the ES path. 10 s after the first completed command buffer with no failure the
+ // launch is marked healthy in bgmtl-bb.state. "crashtest" in bgmtl-bb.arm crashes on purpose 5 s after registration (guard test).
+ #import <Foundation/Foundation.h>
+@@ -65,6 +65,7 @@ static const char *const kAllow[] = { "com.apple.MercuryPoster", "com.apple.Phot
+                                       "com.apple.iconservicesagent", "com.apple.springboard", "com.apple.PosterBoard", NULL };
+ static volatile int g_failures, g_registered, g_bb;
+ static volatile unsigned g_completed;
++static volatile int g_fail_max;         // failed command buffers in a row that trip the kill switch (bgmtl.failmax)
+ 
+ static void
+ ilog(const char *fmt, ...)
+@@ -142,9 +143,18 @@ bgmtl_note_present(const char *line)
+ 
+ // A command buffer finished without error: this launch draws, whatever the watchdog's clock says (RunningBoard suspends the
+ // extension while the wallpaper is hidden, so a suspended watchdog never reaches its 15 s, and a static wallpaper draws once).
++// It also resets the failure count: a kernel SMMU fault voids the submissions in flight and the kernel then resets the GPU, so
++// the command buffers after it fail and the one after the recovery completes again. Counting those recoverable faults for the
++// whole launch turned Metal off on the third one (the iOS 26 iPhone UI fell back to the stock renderer after three), while three
++// failures *in a row* still mean a renderer that does not work.
+ void
+ bgmtl_note_completed(void)
+ {
++   int was = g_failures;
++   if (was) {
++      g_failures = 0;
++      ilog("%d failed command buffer(s) followed by a completion: dead-man counter reset", was);
++   }
+    if (__sync_add_and_fetch(&g_completed, 1) == 1) {
+       if (g_bb) { ilog("backboardd: first command buffer completed"); return; }
+       write_state(0, 1);
+@@ -221,13 +231,35 @@ bgmtl_note_unimplemented(const char *sel)
+    ilog("UNIMPLEMENTED (answered zero): %s", sel);
+ }
+ 
++// /private/var/tmp/bgmtl.failmax: how many failed command buffers *in a row* trip the kill switch (default 3, the original
++// behaviour). Raised (e.g. 200) while the GPU kernel driver recovers from SMMU faults, so a recoverable fault costs one bad frame
++// instead of the whole Metal renderer.
++static int
++fail_max(void)
++{
++   if (!g_fail_max) {
++      int v = 3;
++      FILE *f = fopen("/private/var/tmp/bgmtl.failmax", "r");
++      if (f) { if (fscanf(f, "%d", &v) != 1) v = 3; fclose(f); }
++      if (v < 1) v = 1;
++      if (v > 1000) v = 1000;
++      g_fail_max = v;
++      ilog("dead-man: %d failed command buffer(s) in a row trip the kill switch", v);
++   }
++   return g_fail_max;
++}
++
+ void
+ bgmtl_note_failure(const char *why)
+ {
+    int n = __sync_add_and_fetch(&g_failures, 1);
+-   ilog("command buffer failure %d: %s", n, why ? why : "?");
+-   if (n >= 3)
+-      trip("3 failed command buffers");
++   int max = fail_max();
++   ilog("command buffer failure %d of %d: %s", n, max, why ? why : "?");
++   if (n >= max) {
++      char msg[64];
++      snprintf(msg, sizeof msg, "%d failed command buffers in a row", n);
++      trip(msg);
++   }
+ }
+ 
+ // backboardd: the stricter watchdog (see the header)

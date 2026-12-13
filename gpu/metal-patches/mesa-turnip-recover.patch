@@ -1,9 +1,9 @@
 diff --git a/patches/mesa-26.2/turnip-recover.patch b/patches/mesa-26.2/turnip-recover.patch
 new file mode 100644
-index 0000000..4efe8d8
+index 0000000..5814032
 --- /dev/null
 +++ b/patches/mesa-26.2/turnip-recover.patch
-@@ -0,0 +1,21 @@
+@@ -0,0 +1,137 @@
 +--- a/src/freedreno/vulkan/tu_knl_drm_msm.cc
 ++++ b/src/freedreno/vulkan/tu_knl_drm_msm.cc
 +@@ -325,8 +325,16 @@
@@ -25,3 +25,119 @@ index 0000000..4efe8d8
 + 
 +    return VK_SUCCESS;
 + }
++--- a/src/freedreno/vulkan/tu_cs.cc
+++++ b/src/freedreno/vulkan/tu_cs.cc
++@@ -359,7 +359,25 @@ tu_cs_begin_sub_stream_aligned(struct tu_cs *cs, uint32_t count,
++    if (result != VK_SUCCESS) {
++       /* Freshly declared, nothing owned yet so safe to zero. */
++       memset(sub_cs, 0, sizeof(*sub_cs));
+++      /* Bergamota: a zeroed sub_cs has a NULL device, but many emitters read
+++       * cs->device->physical_device->info while they fill the stream (e.g.
+++       * tu6_emit_rast() and tu_emit_bindless_base_addresses()), and most
+++       * callers of tu_cs_begin_sub_stream() ignore its VkResult. That turned a
+++       * failed sub-stream allocation into a SIGSEGV inside draw recording
+++       * (2026-12-13, SpringBoard unlock: cs->device == NULL at
+++       * info->a6xx.has_legacy_pipeline_shading_rate). Keep the device and the
+++       * mode valid so emitting stays harmless: tu_cs_fail() points cur at the
+++       * shared sink, tu_cs_end_sub_stream() reports no entry, and callers that
+++       * do check the result fail the command buffer instead of the process.
+++       */
+++      sub_cs->device = cs->device;
+++      sub_cs->mode = TU_CS_MODE_EXTERNAL;
+++      sub_cs->writeable = cs->writeable;
+++      sub_cs->name = cs->name;
++       tu_cs_fail(sub_cs, result);
+++      mesa_logw_once("turnip: sub-stream allocation of %u dwords failed (%d); "
+++                     "the draw that asked for it is dropped",
+++                     count * size, (int)result);
++       return result;
++    }
++ 
++--- a/src/freedreno/vulkan/tu_pipeline.cc
+++++ b/src/freedreno/vulkan/tu_pipeline.cc
++@@ -4182,10 +4182,20 @@ tu_emit_draw_state(struct tu_cmd_buffer *cmd)
++        !(cmd->state.pipeline_draw_states & (1u << id))) {                     \
++       unsigned size = tu6_##name##_size<CHIP>(cmd->device, __VA_ARGS__);      \
++       if (size > 0) {                                                         \
++-         tu_cs_begin_sub_stream(&cmd->sub_cs, size, &cs);                     \
++-         tu6_emit_##name<CHIP>(&cs, __VA_ARGS__);                             \
++-         cmd->state.dynamic_state[id] =                                       \
++-            tu_cs_end_draw_state(&cmd->sub_cs, &cs);                          \
+++         VkResult cs_result =                                                 \
+++            tu_cs_begin_sub_stream(&cmd->sub_cs, size, &cs);                  \
+++         if (unlikely(cs_result != VK_SUCCESS)) {                             \
+++            /* Bergamota: don't emit state into a cs that has no space; the   \
+++             * draw is dropped through the command buffer error instead of    \
+++             * writing past a failed stream (2026-12-13).                     \
+++             */                                                               \
+++            vk_command_buffer_set_error(&cmd->vk, cs_result);                 \
+++            cmd->state.dynamic_state[id] = (struct tu_draw_state) {};         \
+++         } else {                                                             \
+++            tu6_emit_##name<CHIP>(&cs, __VA_ARGS__);                          \
+++            cmd->state.dynamic_state[id] =                                    \
+++               tu_cs_end_draw_state(&cmd->sub_cs, &cs);                       \
+++         }                                                                    \
++       } else {                                                                \
++          cmd->state.dynamic_state[id] = {};                                   \
++       }                                                                       \
++@@ -4204,20 +4214,20 @@ tu_emit_draw_state(struct tu_cmd_buffer *cmd)
++          tu_cs_set_writeable(&cmd->sub_cs, false);                            \
++       } else {                                                                \
++          unsigned size = tu6_##name##_size<CHIP>(cmd->device, __VA_ARGS__);   \
++-         if (size > 0) {                                                      \
++-            tu_cs_begin_sub_stream(&cmd->sub_cs, size, &cs);                  \
+++         VkResult cs_result = VK_SUCCESS;                                     \
+++         if (size > 0)                                                        \
+++            cs_result = tu_cs_begin_sub_stream(&cmd->sub_cs, size, &cs);      \
+++         if (unlikely(cs_result != VK_SUCCESS)) {                             \
+++            /* Bergamota: drop the draw rather than fill a failed stream. */   \
+++            vk_command_buffer_set_error(&cmd->vk, cs_result);                 \
+++            cmd->state.dynamic_state[id] = (struct tu_draw_state) {};         \
+++         } else if (size == 0) {                                              \
+++            cmd->state.dynamic_state[id] = {};                                \
+++         } else {                                                             \
++             tu6_emit_##name<CHIP>(&cs, __VA_ARGS__);                          \
++             cmd->state.dynamic_state[id] =                                    \
++                tu_cs_end_draw_state(&cmd->sub_cs, &cs);                       \
++-         } else {                                                             \
++-            cmd->state.dynamic_state[id] = {};                                \
++          }                                                                    \
++-         tu_cs_begin_sub_stream(&cmd->sub_cs,                                 \
++-                                tu6_##name##_size<CHIP>(cmd->device, __VA_ARGS__),  \
++-                                &cs);                                         \
++-         tu6_emit_##name<CHIP>(&cs, __VA_ARGS__);                             \
++-         cmd->state.dynamic_state[id] =                                       \
++-            tu_cs_end_draw_state(&cmd->sub_cs, &cs);                          \
++       }                                                                       \
++       dirty_draw_states |= (1u << id);                                        \
++    }
++--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
+++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
++@@ -7858,7 +7893,13 @@ tu_emit_consts(struct tu_cmd_buffer *cmd, bool compute)
++       return (struct tu_draw_state) {};
++ 
++    struct tu_cs cs;
++-   tu_cs_begin_sub_stream(&cmd->sub_cs, dwords, &cs);
+++   VkResult result = tu_cs_begin_sub_stream(&cmd->sub_cs, dwords, &cs);
+++   if (unlikely(result != VK_SUCCESS)) {
+++      /* Bergamota: the emitters below read cs->device, so a failed stream must
+++       * not be emitted into; fail the command buffer instead (2026-12-13). */
+++      vk_command_buffer_set_error(&cmd->vk, result);
+++      return (struct tu_draw_state) {};
+++   }
++ 
++    if (shared_consts->type == IR3_PUSH_CONSTS_SHARED) {
++       tu6_emit_shared_consts(&cs, shared_consts, cmd->push_constants, compute);
++@@ -8429,6 +8470,12 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
++       dynamic_draw_state_dirty = tu_emit_draw_state<CHIP>(cmd);
++    }
++ 
+++   /* Bergamota: tu_emit_draw_state() records a command buffer error when a
+++    * draw-state sub-stream could not be allocated. Stop here instead of emitting
+++    * a draw that references the empty states it left behind (2026-12-13). */
+++   if (unlikely(vk_command_buffer_get_record_result(&cmd->vk) != VK_SUCCESS))
+++      return vk_command_buffer_get_record_result(&cmd->vk);
+++
++    /* Primitive restart value works in non-indexed draws, we have to disable
++     * prim restart for such draws since we may read stale restart index.
++     */

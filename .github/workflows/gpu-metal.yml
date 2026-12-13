@@ -150,7 +150,7 @@ jobs:
             python3 -I tools/renegade/pacstrip.py --sign out/tools/sweetopen; }
           # Wallpaper: PosterBoard's store cannot be created on the HFS root without sweetpb26.dylib, and the
           # poster tools are the only way to select one without the UI (tools/sweetnet/build.sh b18).
-          for t in sweetposterset sweetlegacywall; do
+          for t in sweetposterset sweetlegacywall sweetwallpaper; do
             xcrun -sdk iphoneos clang -arch arm64e -mios-version-min=18.0 -O2 -fobjc-arc -framework Foundation \
               -framework UIKit "tools/sweetnet/$t.m" -o "out/tools/$t"
             codesign -s - -f --entitlements tools/sweetnet/posterset.entitlements "out/tools/$t"

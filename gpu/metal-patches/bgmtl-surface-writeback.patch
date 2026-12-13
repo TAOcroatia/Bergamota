@@ -1,0 +1,91 @@
+diff --git a/src/bgmtl.m b/src/bgmtl.m
+--- a/src/bgmtl.m
++++ b/src/bgmtl.m
+@@ -582,6 +582,7 @@
+ - (void)bgLinearPending:(int)delta;
+ - (void)bgLinearWriteBack;
+ - (BOOL)bgXR10WriteBack;
++- (BOOL)bgSurfaceWriteBack;   // whatever the command buffer drew, back into the IOSurface this texture stands for
+ @end
+ 
+ @interface BGMTLSampler : _MTLSamplerState {
+@@ -1713,13 +1714,17 @@
+    // What the GPU wrote into an IOSurface becomes visible to the processor (and to a compositor reading it) before the drawable
+    // is presented. In the compositor (BGMTL_BB) the surfaces drawn into are its own framebuffers, which the CPU never reads: no
+    // cache clean there. A GPU write does not move an IOSurface's seed but consumers cache by it, so a write lock/unlock bumps it.
++   // A surface that could not be imported is the other case: the drawing went into our own memory, and it must go back into the
++   // surface or the client's frame is lost (and the next use would copy the surface's old content over it again). That happens in
++   // the compositor too (CoreAnimation renders the app scene and poster canvases into such surfaces: 828 wide, 3312 bytes a row).
+    static int in_compositor = -1;
+    if (in_compositor < 0) in_compositor = getenv("BGMTL_BB") != NULL;
+-   if (_status == 4 && !in_compositor) {
+-      NSMutableSet *surfaces = nil, *xr = nil;
++   if (_status == 4) {
++      NSMutableSet *surfaces = nil, *own = nil;
+       for (BGMTLTexture *t in _written) {
+          BGMTLTexture *root = [t bgRoot];
+-         if (root->_xr2p) { if (!xr) xr = [NSMutableSet set]; [xr addObject:root]; continue; }
++         if (root->_surfCopy) { if (!own) own = [NSMutableSet set]; [own addObject:root]; continue; }
++         if (in_compositor) continue;
+          chl_texture_flush_surface([t chlTexture]);
+          if ([t iosurface]) { if (!surfaces) surfaces = [NSMutableSet set]; [surfaces addObject:(id)[t iosurface]]; }
+       }
+@@ -1727,7 +1732,7 @@
+          IOSurfaceLock((IOSurfaceRef)surf, 0, NULL);
+          IOSurfaceUnlock((IOSurfaceRef)surf, 0, NULL);
+       }
+-      for (BGMTLTexture *t in xr) [t bgXR10WriteBack];   // the write unlock moves these surfaces' seeds
++      for (BGMTLTexture *t in own) [t bgSurfaceWriteBack];   // the write unlock moves these surfaces' seeds
+    }
+    if (_status == 4 && [_presents count]) {
+       uint64_t t_end = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+@@ -2238,6 +2243,49 @@
+    return YES;
+ }
+ 
++// Chlorophyll: the same for a one-plane surface that could not be imported (chlTextureFor:'s plain copy fallback). Every copy
++// keeps the surface's own row pitch, so the texture and the surface hold the same bytes in the same order: the readback is the
++// reverse of the copy-in. Called for anything a command buffer drew into, in the compositor as well: CoreAnimation's scene and
++// poster canvases are 8-bit full-screen surfaces (828 wide -> 3312 bytes a row, not 64-byte aligned, refused by Turnip), and
++// without this their drawing would end up in memory nobody reads while the surface stays empty (black app scenes, no clock).
++- (BOOL)bgSurfaceWriteBack
++{
++   if (_parent) return [(BGMTLTexture *)_parent bgSurfaceWriteBack];
++   if (!_surfCopy || !_tex || !_surface) return NO;
++   if (_xr2p) return [self bgXR10WriteBack];
++   IOSurfaceRef sf = (IOSurfaceRef)_surface;
++   if (IOSurfaceGetPlaneCount(sf) > 1) return NO;   // the copy-in only ever read plane 0
++   unsigned w = MIN(_desc.width, (unsigned)IOSurfaceGetWidth(sf)), h = MIN(_desc.height, (unsigned)IOSurfaceGetHeight(sf));
++   size_t bpr = IOSurfaceGetBytesPerRow(sf);
++   uint8_t *base = (uint8_t *)IOSurfaceGetBaseAddress(sf);
++   if (!w || !h || !bpr || !base) return NO;
++   /* A readback is a submit and a GPU wait, so it is not done for every little surface: CoreAnimation's icon glyph tiles are a
++    * few tens of KB, drawn into and then sampled from this very texture by the same process, so no consumer outside it can miss
++    * the result. What crosses a process boundary is the full-screen canvas (the app scene, the poster, the lock-screen clock).
++    * /private/var/tmp/bgmtl.wball makes every one of them go back, for a test. */
++   static int wb_all = -1;
++   if (wb_all < 0) wb_all = access("/private/var/tmp/bgmtl.wball", F_OK) == 0;
++   if (!wb_all && bpr * h < (128u << 10)) return NO;
++   static unsigned logged;
++   char why[256] = { 0 };
++   const unsigned o[3] = { 0, 0, 0 }, sz[3] = { w, h, 1 };
++   if (IOSurfaceLock(sf, 0, NULL) != 0) {
++      if (__atomic_add_fetch(&logged, 1, __ATOMIC_RELAXED) <= 16) BG_LOG("surface write-back: IOSurface %u cannot be locked\n", IOSurfaceGetID(sf));
++      return NO;
++   }
++   int rc = chl_texture_get(_tex, 0, 0, o, sz, base, bpr, 0, why, sizeof(why));
++   IOSurfaceUnlock(sf, 0, NULL);
++   if (rc != 0) {
++      if (__atomic_add_fetch(&logged, 1, __ATOMIC_RELAXED) <= 16) BG_LOG("surface write-back: %s\n", why);
++      return NO;
++   }
++   _surfSeed = IOSurfaceGetSeed(sf);   // what the surface holds now IS the texture: no copy back over it at the next use
++   _surfFresh = YES;
++   if (__atomic_add_fetch(&logged, 1, __ATOMIC_RELAXED) <= 16)
++      BG_LOG("surface write-back: IOSurface %u %ux%u %zu bytes a row\n", IOSurfaceGetID(sf), w, h, bpr);
++   return YES;
++}
++
+ - (void)bgLinearPending:(int)delta { __atomic_add_fetch(&_linPending, delta, __ATOMIC_ACQ_REL); }
+ // What the GPU wrote, back into the buffer the texture was made over (the caller reads the buffer: iOS 26's icon renderer
+ // draws an icon into such a texture and serializes the buffer's bytes). Called once the command buffer has completed.

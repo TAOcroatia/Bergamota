@@ -130,6 +130,11 @@ jobs:
         if: always()
         run: |
           mkdir -p out/tools
+          # sweetfbstat: the frame-rate counters the IOLog line truncates (copy_us, latch_wait_us, cleans).
+          xcrun -sdk iphoneos clang -arch arm64e -mios-version-min=18.0 -O2 -Wall \
+            tools/sweetnet/sweetfbstat.c -o out/tools/sweetfbstat
+          codesign -s - -f out/tools/sweetfbstat
+          python3 -I tools/renegade/pacstrip.py --sign out/tools/sweetfbstat
           xcrun -sdk iphoneos clang -arch arm64e -mios-version-min=18.0 -O2 -fobjc-arc -framework Foundation \
             -framework CoreGraphics -framework ImageIO -framework IOSurface -framework QuartzCore \
             tools/sweetnet/sweetshot.m -o out/tools/sweetshot

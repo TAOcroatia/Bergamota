@@ -1,0 +1,20 @@
+diff --git a/inject/bgmtl_inject.m b/inject/bgmtl_inject.m
+index c2316ce..aa3510a 100644
+--- a/inject/bgmtl_inject.m
++++ b/inject/bgmtl_inject.m
+@@ -62,8 +62,14 @@ static char g_state[192] = F_STATE, g_off[192] = F_OFF;
+ // com.apple.PosterBoard (2026-10-26, user: "PosterBoard should run on Chlorophyll"): it hosts the wallpaper posters for
+ // SpringBoard and lived without a Metal device; after a SpringBoard restart the wallpaper stayed the poster's flat placeholder
+ // colour while Mercury kept rendering frames nobody composited.
++// com.apple.springboard.SBRendererService: PaperBoardUI's XPC renderer (the lock-screen clock, the wallpaper at rest and under the
++// unlock transition, and the app-scene stills the app switcher draws). It is a Photos/NeutrinoCore client: without a Metal device
++// it aborts on its NUDevice.GPU queue (_NUAssertFailHandler in NeutrinoCore, three reports per boot), and with it gone the lock
++// screen has no clock, every app launch shows a black scene, Recents shows only the blur, and swiping up paints a flat colour from
++// the sides (2026-12-13, user report after the first wallpaper boot).
+ static const char *const kAllow[] = { "com.apple.MercuryPoster", "com.apple.PhotosUIPrivate.PhotosPosterProvider",
+-                                      "com.apple.iconservicesagent", "com.apple.springboard", "com.apple.PosterBoard", NULL };
++                                      "com.apple.springboard.SBRendererService", "com.apple.iconservicesagent",
++                                      "com.apple.springboard", "com.apple.PosterBoard", NULL };
+ static volatile int g_failures, g_registered, g_bb;
+ static volatile unsigned g_completed;
+ static volatile int g_fail_max;         // failed command buffers in a row that trip the kill switch (bgmtl.failmax)

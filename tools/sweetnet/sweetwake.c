@@ -40,15 +40,22 @@ extern void IOHIDEventSetSenderID(IOHIDEventRef, uint64_t);
 #define kIOHIDDigitizerEventRange 0x1
 #define kIOHIDDigitizerEventTouch 0x2
 #define kIOHIDDigitizerEventPosition 0x4
+/* The kernel's touch driver marks an edge-originated touch with this flag for its whole life; UIKit's
+ * home/app-switcher recognizer requires it (a synthetic edge swipe without it is ignored by an app). */
+#define kIOHIDDigitizerEventFromEdgeTip (1u << 11)
+#define EDGE 48.0
 #define kIOHIDEventFieldDigitizerIsDisplayIntegrated 0xb0019
 #define SENDER 0x8000000817319372ULL            /* any fixed id: events are attributed to this "digitizer" */
 
 static IOHIDEventSystemClientRef cli;
+static int g_edge;
 
 static void
 finger(double x, double y, bool touch, uint32_t mask)
 {
 	uint64_t t = mach_absolute_time();
+	if (g_edge)
+		mask |= kIOHIDDigitizerEventFromEdgeTip;
 	IOHIDEventRef hand = IOHIDEventCreateDigitizerEvent(kCFAllocatorDefault, t, kIOHIDDigitizerTransducerTypeHand, 0, 0,
 	    mask, 0, 0, 0, 0, 0, 0, touch, touch, 0);
 	IOHIDEventSetIntegerValue(hand, kIOHIDEventFieldDigitizerIsDisplayIntegrated, 1);
@@ -61,16 +68,24 @@ finger(double x, double y, bool touch, uint32_t mask)
 	CFRelease(hand);
 }
 
+static int
+on_edge(double x, double y)
+{
+	return x <= EDGE || x >= W - EDGE || y <= EDGE || y >= H - EDGE;
+}
+
 static void
 swipe(double x1, double y1, double x2, double y2, int ms)
 {
 	int steps = ms / 8 > 2 ? ms / 8 : 2;
+	g_edge = on_edge(x1, y1);
 	finger(x1, y1, true, kIOHIDDigitizerEventRange | kIOHIDDigitizerEventTouch);
 	for (int i = 1; i <= steps; i++) {
 		usleep(8000);
 		finger(x1 + (x2 - x1) * i / steps, y1 + (y2 - y1) * i / steps, true, kIOHIDDigitizerEventPosition);
 	}
 	finger(x2, y2, false, kIOHIDDigitizerEventRange | kIOHIDDigitizerEventTouch);
+	g_edge = 0;
 }
 
 static void
@@ -142,9 +157,11 @@ main(int argc, char **argv)
 		return 0;
 	} else if (argc == 4 && !strcmp(argv[1], "tap")) {
 		double x = atof(argv[2]), y = atof(argv[3]);
+		g_edge = on_edge(x, y);
 		finger(x, y, true, kIOHIDDigitizerEventRange | kIOHIDDigitizerEventTouch);
 		usleep(60000);
 		finger(x, y, false, kIOHIDDigitizerEventRange | kIOHIDDigitizerEventTouch);
+		g_edge = 0;
 	} else if ((argc == 6 || argc == 7) && !strcmp(argv[1], "swipe")) {
 		swipe(atof(argv[2]), atof(argv[3]), atof(argv[4]), atof(argv[5]), argc == 7 ? atoi(argv[6]) : 300);
 	} else if (argc == 2 && !strcmp(argv[1], "home")) {

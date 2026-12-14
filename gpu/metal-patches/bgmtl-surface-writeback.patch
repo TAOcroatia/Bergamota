@@ -1,7 +1,8 @@
 diff --git a/src/bgmtl.m b/src/bgmtl.m
+index 084ab2c..9b063fc 100644
 --- a/src/bgmtl.m
 +++ b/src/bgmtl.m
-@@ -582,6 +582,7 @@
+@@ -582,6 +582,7 @@ bg_install_fallback(Class c)
  - (void)bgLinearPending:(int)delta;
  - (void)bgLinearWriteBack;
  - (BOOL)bgXR10WriteBack;
@@ -9,7 +10,7 @@ diff --git a/src/bgmtl.m b/src/bgmtl.m
  @end
  
  @interface BGMTLSampler : _MTLSamplerState {
-@@ -1713,13 +1714,17 @@
+@@ -1713,13 +1714,17 @@ bg_idle_trim_schedule(void)
     // What the GPU wrote into an IOSurface becomes visible to the processor (and to a compositor reading it) before the drawable
     // is presented. In the compositor (BGMTL_BB) the surfaces drawn into are its own framebuffers, which the CPU never reads: no
     // cache clean there. A GPU write does not move an IOSurface's seed but consumers cache by it, so a write lock/unlock bumps it.
@@ -30,16 +31,23 @@ diff --git a/src/bgmtl.m b/src/bgmtl.m
           chl_texture_flush_surface([t chlTexture]);
           if ([t iosurface]) { if (!surfaces) surfaces = [NSMutableSet set]; [surfaces addObject:(id)[t iosurface]]; }
        }
-@@ -1727,7 +1732,7 @@
+@@ -1727,7 +1732,14 @@ bg_idle_trim_schedule(void)
           IOSurfaceLock((IOSurfaceRef)surf, 0, NULL);
           IOSurfaceUnlock((IOSurfaceRef)surf, 0, NULL);
        }
 -      for (BGMTLTexture *t in xr) [t bgXR10WriteBack];   // the write unlock moves these surfaces' seeds
-+      for (BGMTLTexture *t in own) [t bgSurfaceWriteBack];   // the write unlock moves these surfaces' seeds
++      for (BGMTLTexture *t in own) {   // the write unlock moves these surfaces' seeds
++         static unsigned traced;
++         if (__atomic_add_fetch(&traced, 1, __ATOMIC_RELAXED) <= 8)
++            BG_LOG("own canvas drawn: IOSurface %u (%u textures in the buffer)\n",
++                   [(BGMTLTexture *)t iosurface] ? (unsigned)IOSurfaceGetID((IOSurfaceRef)[(BGMTLTexture *)t iosurface]) : 0u,
++                   (unsigned)[_written count]);
++         [t bgSurfaceWriteBack];
++      }
     }
     if (_status == 4 && [_presents count]) {
        uint64_t t_end = clock_gettime_nsec_np(CLOCK_MONOTONIC);
-@@ -2238,6 +2243,49 @@
+@@ -2238,6 +2250,69 @@ bg_bind_sampler(BGMTLCommandBuffer *cb, unsigned stage, NSUInteger index, id sam
     return YES;
  }
  
@@ -50,22 +58,42 @@ diff --git a/src/bgmtl.m b/src/bgmtl.m
 +// without this their drawing would end up in memory nobody reads while the surface stays empty (black app scenes, no clock).
 +- (BOOL)bgSurfaceWriteBack
 +{
++   static unsigned skipped, small;
 +   if (_parent) return [(BGMTLTexture *)_parent bgSurfaceWriteBack];
-+   if (!_surfCopy || !_tex || !_surface) return NO;
++   if (!_surfCopy || !_tex || !_surface) {
++      if (__atomic_add_fetch(&skipped, 1, __ATOMIC_RELAXED) <= 8)
++         BG_LOG("surface write-back: skipped IOSurface %u (copy %d, texture %d, surface %d)\n",
++                _surface ? (unsigned)IOSurfaceGetID((IOSurfaceRef)_surface) : 0u, (int)_surfCopy, _tex != NULL, _surface != NULL);
++      return NO;
++   }
 +   if (_xr2p) return [self bgXR10WriteBack];
 +   IOSurfaceRef sf = (IOSurfaceRef)_surface;
-+   if (IOSurfaceGetPlaneCount(sf) > 1) return NO;   // the copy-in only ever read plane 0
++   if (IOSurfaceGetPlaneCount(sf) > 1) {   // the copy-in only ever read plane 0
++      if (__atomic_add_fetch(&skipped, 1, __ATOMIC_RELAXED) <= 8)
++         BG_LOG("surface write-back: skipped IOSurface %u with %zu planes\n", IOSurfaceGetID(sf), IOSurfaceGetPlaneCount(sf));
++      return NO;
++   }
 +   unsigned w = MIN(_desc.width, (unsigned)IOSurfaceGetWidth(sf)), h = MIN(_desc.height, (unsigned)IOSurfaceGetHeight(sf));
 +   size_t bpr = IOSurfaceGetBytesPerRow(sf);
 +   uint8_t *base = (uint8_t *)IOSurfaceGetBaseAddress(sf);
-+   if (!w || !h || !bpr || !base) return NO;
++   if (!w || !h || !bpr || !base) {
++      if (__atomic_add_fetch(&skipped, 1, __ATOMIC_RELAXED) <= 8)
++         BG_LOG("surface write-back: skipped IOSurface %u (%ux%u, %zu bytes a row, base %p)\n", IOSurfaceGetID(sf), w, h, bpr,
++                (void *)base);
++      return NO;
++   }
 +   /* A readback is a submit and a GPU wait, so it is not done for every little surface: CoreAnimation's icon glyph tiles are a
 +    * few tens of KB, drawn into and then sampled from this very texture by the same process, so no consumer outside it can miss
 +    * the result. What crosses a process boundary is the full-screen canvas (the app scene, the poster, the lock-screen clock).
 +    * /private/var/tmp/bgmtl.wball makes every one of them go back, for a test. */
 +   static int wb_all = -1;
 +   if (wb_all < 0) wb_all = access("/private/var/tmp/bgmtl.wball", F_OK) == 0;
-+   if (!wb_all && bpr * h < (128u << 10)) return NO;
++   if (!wb_all && bpr * h < (128u << 10)) {
++      if (__atomic_add_fetch(&small, 1, __ATOMIC_RELAXED) <= 8)
++         BG_LOG("surface write-back: skipped IOSurface %u %ux%u %zu bytes a row (under 128 KiB, bgmtl.wball off)\n",
++                IOSurfaceGetID(sf), w, h, bpr);
++      return NO;
++   }
 +   static unsigned logged;
 +   char why[256] = { 0 };
 +   const unsigned o[3] = { 0, 0, 0 }, sz[3] = { w, h, 1 };

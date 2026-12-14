@@ -28,7 +28,7 @@ index 20572ec..201cbb1 100644
     cb->dev->vk.vkCmdBindIndexBuffer(cb->cb, index_buffer->vk, index_offset, mtl_index_type ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
     cb->dev->vk.vkCmdDrawIndexed(cb->cb, index_count, instances ? instances : 1, 0, base_vertex, base_instance);
 diff --git a/air/chl_vk.c b/air/chl_vk.c
-index 36589da..5483aad 100644
+index 36589da..30669c4 100644
 --- a/air/chl_vk.c
 +++ b/air/chl_vk.c
 @@ -43,6 +43,10 @@ typedef struct VkPipelineShaderStageNirCreateInfoMESA {
@@ -126,7 +126,25 @@ index 36589da..5483aad 100644
  
  /* ---------------------------------------------------------------------------------------------------------------------
   * Textures
-@@ -1095,6 +1140,10 @@ chl_texture_create(struct chl_device *d, const struct chl_texture_desc *desc, ch
+@@ -1085,9 +1130,14 @@ chl_texture_create(struct chl_device *d, const struct chl_texture_desc *desc, ch
+    VkMemoryRequirements req;
+    d->vk.vkGetImageMemoryRequirements(d->dev, t->image, &req);
+    VkMemoryAllocateInfo ai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, req.size, d->mt_host };
+-   if (d->vk.vkAllocateMemory(d->dev, &ai, NULL, &t->mem) != VK_SUCCESS ||
+-       d->vk.vkBindImageMemory(d->dev, t->image, t->mem, 0) != VK_SUCCESS) {
+-      say(why, why_size, "%s would not allocate %llu bytes for a %ux%u %s", d->name, (unsigned long long)req.size, w, h, f->name);
++   VkResult ar = d->vk.vkAllocateMemory(d->dev, &ai, NULL, &t->mem);
++   VkResult br = ar == VK_SUCCESS ? d->vk.vkBindImageMemory(d->dev, t->image, t->mem, 0) : ar;
++   if (ar != VK_SUCCESS || br != VK_SUCCESS) {
++      unsigned heap = d->mt_host < d->memprops.memoryTypeCount ? d->memprops.memoryTypes[d->mt_host].heapIndex : 0;
++      say(why, why_size, "%s would not allocate (%d) or bind (%d) %llu bytes for a %ux%u %s (VkFormat %d, usage %#x, %u levels, "
++          "%u layers, memtype %u of %#x, heap %u = %llu MiB)", d->name, ar, br, (unsigned long long)req.size, w, h, f->name, f->vk,
++          vu, mips, layers, d->mt_host, req.memoryTypeBits, heap,
++          (unsigned long long)(heap < d->memprops.memoryHeapCount ? d->memprops.memoryHeaps[heap].size >> 20 : 0));
+       if (t->mem)
+          d->vk.vkFreeMemory(d->dev, t->mem, NULL);
+       d->vk.vkDestroyImage(d->dev, t->image, NULL);
+@@ -1095,6 +1145,10 @@ chl_texture_create(struct chl_device *d, const struct chl_texture_desc *desc, ch
        return NULL;
     }
     t->view = make_view(t, view_type(t->type), 0, mips, 0, layers, true);
@@ -137,7 +155,7 @@ index 36589da..5483aad 100644
     transition_new_image(d, t);
     return t;
  }
-@@ -1141,12 +1190,22 @@ chl_texture_from_iosurface(struct chl_device *d, const struct chl_texture_desc *
+@@ -1141,12 +1195,22 @@ chl_texture_from_iosurface(struct chl_device *d, const struct chl_texture_desc *
     }
     struct chl_sbo sb;
     int pfd = sweet_drm_surface_prime(surface_id, &sb);
@@ -163,7 +181,7 @@ index 36589da..5483aad 100644
     /* Client memory (another process's pages, CoreUI's icon images among them): the kernel maps it read-only and with no
      * scratch tail after it, and the GPU's texture and tile fetches read past an image's last row, into the unmapped guard
      * page after every BO (SMMU faults while SpringBoard drew icons, 2026-10-26). Such a surface is copied instead
-@@ -1175,6 +1234,7 @@ chl_texture_from_iosurface(struct chl_device *d, const struct chl_texture_desc *
+@@ -1175,6 +1239,7 @@ chl_texture_from_iosurface(struct chl_device *d, const struct chl_texture_desc *
     t->width = w, t->height = h, t->depth = 1, t->levels = 1, t->layers = 1, t->samples = 1;
     t->usage = desc->usage ? desc->usage : (CHL_USAGE_SHADER_READ | CHL_USAGE_RENDER_TARGET);
     t->surface_handle = sb.handle;
@@ -171,7 +189,7 @@ index 36589da..5483aad 100644
     memcpy(t->swizzle, desc->swizzle, 4);
     VkFormatProperties fp;
     d->vk.vkGetPhysicalDeviceFormatProperties(d->pd, f->vk, &fp);
-@@ -1211,9 +1271,10 @@ chl_texture_from_iosurface(struct chl_device *d, const struct chl_texture_desc *
+@@ -1211,9 +1276,10 @@ chl_texture_from_iosurface(struct chl_device *d, const struct chl_texture_desc *
           ;
     VkMemoryAllocateInfo ai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &imp, req.size, mt };
     r = d->vk.vkAllocateMemory(d->dev, &ai, NULL, &t->mem);   /* takes the fd */
@@ -185,7 +203,7 @@ index 36589da..5483aad 100644
        if (r != VK_SUCCESS)
           sbo_give_back(pfd, &sb);   /* not taken by Turnip; a failed bind gives it back through vkFreeMemory */
        if (t->mem)
-@@ -1272,6 +1333,7 @@ chl_texture_view(struct chl_texture *parent, unsigned pixel_format, unsigned typ
+@@ -1272,6 +1338,7 @@ chl_texture_view(struct chl_texture *parent, unsigned pixel_format, unsigned typ
     obj_retain(&root->o);
     v->parent = root;
     v->image = root->image;
@@ -193,7 +211,7 @@ index 36589da..5483aad 100644
     v->fmt = f;
     v->vkfmt = f->vk;
     v->type = type;
-@@ -2141,6 +2203,7 @@ flush_bindings(struct chl_cmdbuf *cb, VkPipelineBindPoint bp, const struct chl_l
+@@ -2141,6 +2208,7 @@ flush_bindings(struct chl_cmdbuf *cb, VkPipelineBindPoint bp, const struct chl_l
           VkDeviceSize range = b->size - aligned;
           if (t == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER && range > d->props.limits.maxUniformBufferRange)
              range = d->props.limits.maxUniformBufferRange;
@@ -201,7 +219,7 @@ index 36589da..5483aad 100644
           bi[nw] = (VkDescriptorBufferInfo){ b->vk, aligned, range };
           w[nw].pBufferInfo = &bi[nw];
           push[stage * 32 + n] = (uint32_t)(off - aligned);
-@@ -2153,8 +2216,10 @@ flush_bindings(struct chl_cmdbuf *cb, VkPipelineBindPoint bp, const struct chl_l
+@@ -2153,8 +2221,10 @@ flush_bindings(struct chl_cmdbuf *cb, VkPipelineBindPoint bp, const struct chl_l
              level = tx && l->level[i] >= tx->levels ? tx->levels - 1 : l->level[i];
           }
           VkImageView v = VK_NULL_HANDLE;

@@ -68,6 +68,7 @@ static int g_bolog = -1;
 static int g_bolog_fd = -1;
 static char g_bolog_path[160];
 static pthread_mutex_t g_bolog_lock = PTHREAD_MUTEX_INITIALIZER;
+static unsigned g_bo_new, g_bo_close;   /* successful GEM_NEW / GEM_CLOSE calls (diagnostic live BO count) */
 
 static void
 bolog_open(void)
@@ -87,6 +88,24 @@ bolog_open(void)
 	if (g_bolog_fd < 0) {
 		g_bolog = 0;
 	}
+}
+
+/* The switch is read at connect time, but a long-lived process (backboardd) connects before the file can be created:
+ * look again at most once a second while it is off, as bg_trace() does for the Metal shim's trace. */
+static void
+bolog_poll(void)
+{
+	static time_t next;
+
+	if (g_bolog > 0) {
+		return;
+	}
+	time_t now = time(NULL);
+	if (now < next) {
+		return;
+	}
+	next = now + 1;
+	bolog_open();
 }
 
 static void
@@ -124,8 +143,9 @@ bolog_call(uint32_t sel, const uint8_t *in, const uint8_t *out, size_t outsz)
 	switch (sel) {
 	case SWEET_GPU_SEL_GEM_NEW: {
 		const struct sweet_msm_gem_new *i = (const void *)in, *o = (const void *)out;
-		n = snprintf(b, sizeof(b), "%llu new h=%u size=%llu\n", bolog_us(), outsz >= sizeof(*o) ? o->handle : 0,
-		    (unsigned long long)i->size);
+		unsigned live = __atomic_load_n(&g_bo_new, __ATOMIC_RELAXED) - __atomic_load_n(&g_bo_close, __ATOMIC_RELAXED);
+		n = snprintf(b, sizeof(b), "%llu new h=%u size=%llu live=%d\n", bolog_us(), outsz >= sizeof(*o) ? o->handle : 0,
+		    (unsigned long long)i->size, (int)live);
 		break;
 	}
 	case SWEET_GPU_SEL_SURFACE_BO: {
@@ -171,19 +191,26 @@ bolog_call(uint32_t sel, const uint8_t *in, const uint8_t *out, size_t outsz)
 	}
 }
 
+static int io_errno(kern_return_t kr);
+
 /* After a failed call. A failed SURFACE_BO is otherwise invisible here (bolog_call only runs for successes), and its
  * kernel answer says why: NotFound = the surface id is not in the kernel's table, Unsupported = no memory or client
  * (pinned) memory, NoMemory/NoSpace = no GPU address space or GEM slot. */
 static void
 bolog_fail(uint32_t sel, const uint8_t *in, kern_return_t kr)
 {
-	char b[160];
+	char b[200];
 	int n = 0;
 
 	if (sel == SWEET_GPU_SEL_SURFACE_BO) {
 		const struct sweet_gpu_surface_bo *i = (const void *)in;
 		n = snprintf(b, sizeof(b), "%llu sbo FAIL surf=%u handle=%u kr=%#x\n", bolog_us(), i->surface_id, i->handle,
 		    (unsigned)kr);
+	} else if (sel == SWEET_GPU_SEL_GEM_NEW) {
+		const struct sweet_msm_gem_new *i = (const void *)in;
+		unsigned live = __atomic_load_n(&g_bo_new, __ATOMIC_RELAXED) - __atomic_load_n(&g_bo_close, __ATOMIC_RELAXED);
+		n = snprintf(b, sizeof(b), "%llu new FAIL size=%llu kr=%#x errno=%d live=%d\n", bolog_us(),
+		    (unsigned long long)i->size, (unsigned)kr, io_errno(kr), (int)live);
 	} else if (g_trace) {
 		n = snprintf(b, sizeof(b), "%llu sel=%#x FAIL kr=%#x\n", bolog_us(), sel, (unsigned)kr);
 	}
@@ -336,6 +363,7 @@ sweet_call(uint32_t sel, void *data, size_t size)
 	if (!connect_once()) {
 		return -ENODEV;
 	}
+	bolog_poll();
 	if (want == 0 || want > sizeof(in)) {
 		return -ENOSYS;
 	}
@@ -367,6 +395,12 @@ sweet_call(uint32_t sel, void *data, size_t size)
 	}
 	if (g_trace && kr != KERN_SUCCESS && sel != SWEET_GPU_SEL_WAIT_FENCE) {
 		fprintf(stderr, "sweet_drm: selector %#x -> %#x\n", sel, kr);
+	}
+	if (kr == KERN_SUCCESS && sel == SWEET_GPU_SEL_GEM_NEW) {
+		__atomic_add_fetch(&g_bo_new, 1, __ATOMIC_RELAXED);
+	}
+	if (kr == KERN_SUCCESS && sel == SWEET_GPU_SEL_GEM_CLOSE) {
+		__atomic_add_fetch(&g_bo_close, 1, __ATOMIC_RELAXED);
 	}
 	if (kr == KERN_SUCCESS && g_bolog > 0) {
 		bolog_call(sel, in, out, outsz);
@@ -1037,6 +1071,12 @@ sweet_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
 		if (kr == KERN_SUCCESS) {
 			IOConnectUnmapMemory64(g_conn, (uint32_t)off, mach_task_self(), a);
 		}
+		if (g_bolog > 0) {
+			char b[160];
+			int n = snprintf(b, sizeof(b), "%llu mmap FAIL h=%u len=%zu got=%llu kr=%#x\n", bolog_us(), (uint32_t)off, len,
+			    (unsigned long long)s, (unsigned)kr);
+			if (n > 0) bolog_line(b, (size_t)(n < (int)sizeof(b) ? n : (int)sizeof(b)));
+		}
 		errno = kr == KERN_SUCCESS ? EINVAL : io_errno(kr);
 		return MAP_FAILED;
 	}
@@ -1046,6 +1086,13 @@ sweet_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
 		g_maps[g_nmaps].handle = (uint32_t)off;
 		g_maps[g_nmaps].len = len;
 		g_nmaps++;
+	} else if (g_bolog > 0) {
+		static int warned;
+		if (__atomic_exchange_n(&warned, 1, __ATOMIC_RELAXED) == 0) {
+			char b[120];
+			int n = snprintf(b, sizeof(b), "%llu maps table full at %u (unmap may not find its handle)\n", bolog_us(), g_nmaps);
+			if (n > 0) bolog_line(b, (size_t)n);
+		}
 	}
 	pthread_mutex_unlock(&g_lock);
 	return (void *)(uintptr_t)a;

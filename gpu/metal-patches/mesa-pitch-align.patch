@@ -1,9 +1,9 @@
 diff --git a/patches/mesa-26.2/ios-pitch-align.patch b/patches/mesa-26.2/ios-pitch-align.patch
 new file mode 100644
-index 0000000..7391550
+index 0000000..ee00426
 --- /dev/null
 +++ b/patches/mesa-26.2/ios-pitch-align.patch
-@@ -0,0 +1,26 @@
+@@ -0,0 +1,44 @@
 +--- a/src/freedreno/fdl/fd6_layout.c
 ++++ b/src/freedreno/fdl/fd6_layout.c
 +@@ -218,8 +218,21 @@
@@ -30,3 +30,21 @@ index 0000000..7391550
 +    }
 + 
 +    uint32_t ubwc_width0 = params->width0;
++@@ -284,7 +284,16 @@
++        * The pitch is already sufficiently aligned, but height
++        * may not be. note this only matters if last level is linear
++        */
++-      if (level == params->mip_levels - 1)
+++      /* Bergamota (iOS/Metal): an imported image's memory is the producer's (an IOSurface), allocated for
+++       * exactly pitch * height and page-rounded, and Turnip refuses an import whose image wants more than the
+++       * buffer holds (msm_bo_init_dmabuf: real_size < size -> VK_ERROR_INVALID_EXTERNAL_HANDLE). This padding
+++       * alone pushed a 492x1065 RGBA8 surface (1984 bytes a row, 2,112,960 bytes) to 2,118,912, so every
+++       * imported surface whose height is not a multiple of 4 fell back to a CPU copy. The over-fetch it guards
+++       * against is a 16x4 mem<->gmem blit; an import is sampled or rendered into, the 2D path uses exact rects,
+++       * and the kernel leaves an unmapped guard page after every BO, so a stray fetch faults loudly instead of
+++       * touching a neighbour's pixels.
+++       */
+++      if (level == params->mip_levels - 1 && !explicit_layout)
++          nblocksy = align(nblocksy, 4);
++ 
++       slice->offset = offset + layout->size;

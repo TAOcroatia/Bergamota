@@ -171,6 +171,27 @@ bolog_call(uint32_t sel, const uint8_t *in, const uint8_t *out, size_t outsz)
 	}
 }
 
+/* After a failed call. A failed SURFACE_BO is otherwise invisible here (bolog_call only runs for successes), and its
+ * kernel answer says why: NotFound = the surface id is not in the kernel's table, Unsupported = no memory or client
+ * (pinned) memory, NoMemory/NoSpace = no GPU address space or GEM slot. */
+static void
+bolog_fail(uint32_t sel, const uint8_t *in, kern_return_t kr)
+{
+	char b[160];
+	int n = 0;
+
+	if (sel == SWEET_GPU_SEL_SURFACE_BO) {
+		const struct sweet_gpu_surface_bo *i = (const void *)in;
+		n = snprintf(b, sizeof(b), "%llu sbo FAIL surf=%u handle=%u kr=%#x\n", bolog_us(), i->surface_id, i->handle,
+		    (unsigned)kr);
+	} else if (g_trace) {
+		n = snprintf(b, sizeof(b), "%llu sel=%#x FAIL kr=%#x\n", bolog_us(), sel, (unsigned)kr);
+	}
+	if (n > 0) {
+		bolog_line(b, (size_t)(n < (int)sizeof(b) ? n : (int)sizeof(b)));
+	}
+}
+
 static struct {
 	void    *addr;
 	uint32_t handle;
@@ -350,6 +371,9 @@ sweet_call(uint32_t sel, void *data, size_t size)
 	if (kr == KERN_SUCCESS && g_bolog > 0) {
 		bolog_call(sel, in, out, outsz);
 	}
+	if (kr != KERN_SUCCESS && g_bolog > 0) {
+		bolog_fail(sel, in, kr);
+	}
 	if (kr == KERN_SUCCESS && outsz) {
 		memcpy(data, out, outsz < size ? outsz : size);
 	}
@@ -469,7 +493,25 @@ drmGetCap(int fd, uint64_t cap, uint64_t *value)
 EXPORT int sweet_drm_surface_bo(int fd, struct sweet_gpu_surface_bo *io);
 #define PRIME_MAX 256
 static struct { int fd; uint32_t handle; uint64_t size; } g_prime[PRIME_MAX];
+static unsigned g_prime_next;
 static pthread_mutex_t g_prime_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/*
+ * Registering an fd number forgets every earlier entry with that number: these fds are opens of /dev/null, so the
+ * number comes back as soon as Vulkan closes one, and a stale entry would then answer drmPrimeFDToHandle and
+ * sweet_drm_prime_size for the *next* surface with the previous one's handle and size. That is an import onto the
+ * wrong BO (or, when the old size is smaller than the image, Turnip's "real_size < size" refusal: a texture that
+ * would not allocate for no visible reason). Slots otherwise fill in order and the oldest is forgotten when full.
+ */
+static void
+prime_forget(int fd)
+{
+	for (int i = 0; i < PRIME_MAX; i++) {
+		if (g_prime[i].fd == fd) {
+			memset(&g_prime[i], 0, sizeof(g_prime[i]));
+		}
+	}
+}
 
 EXPORT int
 sweet_drm_surface_prime(int surface_id, struct sweet_gpu_surface_bo *out)
@@ -485,12 +527,15 @@ sweet_drm_surface_prime(int surface_id, struct sweet_gpu_surface_bo *out)
 	if (pfd < 0)
 		return -1;
 	pthread_mutex_lock(&g_prime_lock);
+	prime_forget(pfd);
 	int slot = -1;
 	for (int i = 0; i < PRIME_MAX && slot < 0; i++)
-		if (g_prime[i].fd == pfd || g_prime[i].fd == 0)
+		if (g_prime[i].fd == 0)
 			slot = i;
-	if (slot < 0)
-		slot = pfd % PRIME_MAX;
+	if (slot < 0) {
+		slot = (int)g_prime_next;
+		g_prime_next = (g_prime_next + 1) % PRIME_MAX;
+	}
 	g_prime[slot].fd = pfd;
 	g_prime[slot].handle = out->handle;
 	g_prime[slot].size = out->size;

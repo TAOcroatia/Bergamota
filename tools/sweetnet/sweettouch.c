@@ -1,7 +1,8 @@
 /*
  * sweettouch: synthetic touch and buttons over SSH, for testing without hands on the phone.
  *   sweettouch tap X Y                     one finger, points (375x812 space of the iPhone11,8 userland)
- *   sweettouch swipe X1 Y1 X2 Y2 [MS]      drag, default 300 ms
+ *   sweettouch swipe X1 Y1 X2 Y2 [MS] [HOLD]  drag, default 300 ms; HOLD keeps the finger down that
+ *                                          many ms at the end (the app switcher needs a stopped finger)
  *   sweettouch home | lock                 Home (menu) / Power (lock) button press
  * Events go into the HID event system (IOHIDEventSystemClientDispatchEvent) like a digitizer's, with the
  * entitlement com.apple.private.hid.client.event-dispatch (touch.entitlements). iOS 18, arm64e + pacstrip.
@@ -79,13 +80,20 @@ int main(int argc, char **argv)
 		finger(x, y, true, kIOHIDDigitizerEventRange | kIOHIDDigitizerEventTouch);
 		usleep(60000);
 		finger(x, y, false, kIOHIDDigitizerEventRange | kIOHIDDigitizerEventTouch);
-	} else if ((argc == 6 || argc == 7) && !strcmp(argv[1], "swipe")) {
+	} else if ((argc == 6 || argc == 7 || argc == 8) && !strcmp(argv[1], "swipe")) {
 		double x1 = atof(argv[2]), y1 = atof(argv[3]), x2 = atof(argv[4]), y2 = atof(argv[5]);
-		int ms = argc == 7 ? atoi(argv[6]) : 300, steps = ms / 8 > 2 ? ms / 8 : 2;
+		int ms = argc >= 7 ? atoi(argv[6]) : 300, hold = argc == 8 ? atoi(argv[7]) : 0;
+		int steps = ms / 8 > 2 ? ms / 8 : 2;
 		finger(x1, y1, true, kIOHIDDigitizerEventRange | kIOHIDDigitizerEventTouch);
 		for (int i = 1; i <= steps; i++) {
 			usleep(8000);
 			finger(x1 + (x2 - x1) * i / steps, y1 + (y2 - y1) * i / steps, true, kIOHIDDigitizerEventPosition);
+		}
+		/* A hold is the finger resting where the drag ended: UIKit opens the app switcher when an
+		 * upward drag stops for ~0.3 s. Keep the digitizer updating so the gesture does not time out. */
+		for (int t = 0; t < hold; t += 25) {
+			usleep(25000);
+			finger(x2, y2, true, kIOHIDDigitizerEventPosition);
 		}
 		finger(x2, y2, false, kIOHIDDigitizerEventRange | kIOHIDDigitizerEventTouch);
 	} else if (argc == 2 && !strcmp(argv[1], "home")) {
@@ -93,7 +101,7 @@ int main(int argc, char **argv)
 	} else if (argc == 2 && !strcmp(argv[1], "lock")) {
 		button(0x0c, 0x30);     /* consumer page, power */
 	} else {
-		fprintf(stderr, "usage: sweettouch tap X Y | swipe X1 Y1 X2 Y2 [MS] | home | lock   (points, 375x812)\n");
+		fprintf(stderr, "usage: sweettouch tap X Y | swipe X1 Y1 X2 Y2 [MS [HOLDMS]] | home | lock   (points, 375x812)\n");
 		return 2;
 	}
 	usleep(50000);

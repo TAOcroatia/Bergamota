@@ -1,0 +1,187 @@
+diff --git a/src/bgmtl.m b/src/bgmtl.m
+--- a/src/bgmtl.m
++++ b/src/bgmtl.m
+@@ -511,6 +511,10 @@
+    NSInteger _status;
+    NSMutableArray *_completed, *_scheduled, *_presents;   // handlers; drawables to present once the work has completed
+    dispatch_group_t _done;                                 // left when the completion has run: waitUntilCompleted
++   dispatch_group_t _sched;                                // left when the scheduled handlers have been delivered: waitUntilScheduled
++   int _schedDone;                                         // the scheduled handlers were delivered (once)
++   int _schedLeft;                                         // _sched was left (once)
++   os_unfair_lock _schedLock;                              // guards _scheduled additions against delivery
+    int _slotReturned;                                      // the base queue's in-flight slot given back (bg_return_slot)
+    NSMutableSet *_linWritten;                              // buffer-backed textures this command buffer writes
+    NSMutableSet *_written;                                 // textures rendered or resolved into (IOSurface sync, XR10 write-back)
+@@ -525,6 +529,7 @@
+ - (void)bgSkip:(const char *)what why:(const char *)why;
+ - (void)bgFailWith:(NSString *)why code:(NSInteger)code;
+ - (void)bgCompleteFrom:(uint64_t)t_begin;
++- (void)bgDeliverScheduled;
+ @end
+ 
+ @interface BGMTLComputeEncoder : _MTLCommandEncoder {
+@@ -562,6 +567,8 @@
+    unsigned long _linSeq; // the command buffer (g_bg_cb_seq) it was last filled from its buffer for: once per command buffer
+    int _linPending;       // command buffers in flight that write it: no fill from the buffer until they wrote back
+    const void *_ncBytes; // newTextureWithBytesNoCopy: the caller's memory, refreshed from at each use like _linSrc
++   unsigned long _ncSeq;  // the command buffer (g_bg_cb_seq) it was last filled from _ncBytes for: once per command buffer
++   uint8_t *_ncShadow;    // the bytes last uploaded from _ncBytes: unchanged bytes need no upload
+    BOOL _surfCopy;       // an IOSurface the GPU could not import: own memory, refreshed from the surface at each use
+    BOOL _xr2p;           // ... a two-plane RGB10A8_2P_XR10 one ('b3a8': XR10 RGB + A8 alpha), decoded into BGRA8 at each refresh
+    uint32_t _surfSeed;   // the surface's seed at the last refresh (an unchanged surface is not copied again)
+@@ -1000,6 +1007,10 @@
+    t->_ncBytes = p;
+    t->_ncLength = length;
+    t->_ncDealloc = dealloc ? Block_copy(dealloc) : NULL;
++   static unsigned nc_logged;
++   if (__atomic_add_fetch(&nc_logged, 1, __ATOMIC_RELAXED) <= 8)
++      BG_LOG("no-copy texture %ux%u fmt %lu: %lu bytes (%lu a row)\n", t->_desc.width, t->_desc.height,
++             (unsigned long)[d pixelFormat], (unsigned long)length, (unsigned long)(length / (t->_desc.height ? t->_desc.height : 1)));
+    return t;
+ }
+ 
+@@ -1494,6 +1505,8 @@
+    _scheduled = [[NSMutableArray alloc] init];
+    _presents = [[NSMutableArray alloc] init];
+    _done = dispatch_group_create();
++   _sched = dispatch_group_create();
++   _schedLock = OS_UNFAIR_LOCK_INIT;
+    _status = 1;   // MTLCommandBufferStatusEnqueued
+    _seq = __atomic_add_fetch(&g_bg_cb_seq, 1, __ATOMIC_RELAXED);
+    char why[256] = { 0 };
+@@ -1509,6 +1522,7 @@
+    [_queue release]; [_error release]; [_completed release]; [_scheduled release]; [_presents release];
+    [_linWritten release]; [_written release]; [_noCopy release];
+    if (_done) dispatch_release(_done);
++   if (_sched) dispatch_release(_sched);
+    [super dealloc];
+ }
+ - (id)device { return [_queue device]; }
+@@ -1519,7 +1533,14 @@
+ - (void)addScheduledHandler:(void (^)(id))block
+ {
+    if (!block) return;
+-   if (_status >= 3) block(self); else [_scheduled addObject:[[block copy] autorelease]];
++   os_unfair_lock_lock(&_schedLock);
++   if (_status >= 3 || __atomic_load_n(&_schedDone, __ATOMIC_ACQUIRE)) {
++      os_unfair_lock_unlock(&_schedLock);
++      block(self);
++      return;
++   }
++   [_scheduled addObject:[[block copy] autorelease]];
++   os_unfair_lock_unlock(&_schedLock);
+ }
+ - (void)presentDrawable:(id)drawable { if (drawable) [_presents addObject:@[ drawable, @0.0, @0.0 ]]; }
+ - (void)presentDrawable:(id)drawable atTime:(CFTimeInterval)t { if (drawable) [_presents addObject:@[ drawable, @(t), @0.0 ]]; }
+@@ -1529,7 +1550,13 @@
+    if (!block) return;
+    if (_status >= 4) block(self); else [_completed addObject:[[block copy] autorelease]];
+ }
+-- (void)waitUntilScheduled { if (_status >= 2 && getenv("BGMTL_BB")) dispatch_group_wait(_done, DISPATCH_TIME_FOREVER); }
++/* Waits for the scheduled handlers, not for the GPU: the compositor hands the drawable on and encodes the next frame while
++ * the GPU is still drawing this one (the kernel's swap fence holds the scanout until the GPU writes land). Waiting on _done
++ * here serialized every frame with the previous one's GPU time (d1d04a6 moved the handlers to submission but left this). */
++- (void)waitUntilScheduled
++{
++   if (_status >= 2 && getenv("BGMTL_BB") && _sched) dispatch_group_wait(_sched, DISPATCH_TIME_FOREVER);
++}
+ 
+ - (void)bgFailWith:(NSString *)why code:(NSInteger)code
+ {
+@@ -1630,11 +1657,14 @@
+    __atomic_add_fetch(&g_bg_commit_seq, 1, __ATOMIC_RELAXED);
+    bgmtl_note_committed();
+    uint64_t t_begin = clock_gettime_nsec_np(CLOCK_MONOTONIC);
++   dispatch_group_enter(_done);
++   dispatch_group_enter(_sched);
++   __atomic_store_n(&_schedDone, 0, __ATOMIC_RELEASE);
++   __atomic_store_n(&_schedLeft, 0, __ATOMIC_RELEASE);
+    _status = 2;   // Committed
+    BG_TRACE("commit: %u draws\n", _draws);
+    for (BGMTLBuffer *b in _noCopy) [b bgRefresh];
+    for (BGMTLTexture *t in _linWritten) [t bgLinearPending:1];
+-   dispatch_group_enter(_done);
+    // "scheduled" before the GPU has finished, unless BGMTL_DEFER_SCHEDULED=1 (the kernel holds a swap until the GPU work before
+    // it completed, so the render server may hand the framebuffer on now and encode the next frame while the GPU draws this one)
+    static int defer_scheduled = -1;
+@@ -1649,7 +1679,7 @@
+       if (chl_cmdbuf_commit(_ccb, NULL, NULL, why, sizeof(why)) != 0) [self bgFailWith:[NSString stringWithUTF8String:why] code:2];
+       if (_status != 5 && !defer_scheduled) _status = 3;
+       uint64_t t_flushed = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+-      if (!defer_scheduled) { for (void (^h)(id) in _scheduled) h(self); [_scheduled removeAllObjects]; }
++      if (!defer_scheduled) [self bgDeliverScheduled];
+       if (_status != 5 && chl_cmdbuf_wait(_ccb, why, sizeof(why)) != 0) [self bgFailWith:[NSString stringWithUTF8String:why] code:3];
+       else if (_status != 5) _status = 4;
+       bg_perf_note(_t_first, t_begin, t_flushed, clock_gettime_nsec_np(CLOCK_MONOTONIC), _draws);
+@@ -1665,7 +1695,7 @@
+       if (chl_cmdbuf_commit(_ccb, bg_cmdbuf_done, ctx, why, sizeof(why)) != 0)
+          return;   // bg_cmdbuf_done ran with the failure
+       ctx->t_flushed = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+-      if (!defer_scheduled) { for (void (^h)(id) in _scheduled) h(self); [_scheduled removeAllObjects]; }
++      if (!defer_scheduled) [self bgDeliverScheduled];
+       return;
+    }
+    [self bgCompleteFrom:t_begin];
+@@ -1699,12 +1729,26 @@
+    });
+ }
+ 
++// Runs the scheduled handlers once, then releases waitUntilScheduled: from commit after the submit, or from completion
++// when the compositor asked for its old deferral (BGMTL_DEFER_SCHEDULED=1). Only one path delivers them.
++- (void)bgDeliverScheduled
++{
++   if (__atomic_exchange_n(&_schedDone, 1, __ATOMIC_ACQ_REL)) return;
++   NSArray *pending;
++   os_unfair_lock_lock(&_schedLock);
++   pending = [_scheduled copy];
++   [_scheduled removeAllObjects];
++   os_unfair_lock_unlock(&_schedLock);
++   for (void (^h)(id) in pending) h(self);
++   [pending release];
++   if (__atomic_exchange_n(&_schedLeft, 1, __ATOMIC_ACQ_REL) == 0) dispatch_group_leave(_sched);
++}
++
+ // What follows a completed (or failed) command buffer; run on chl's completion thread, or inline when tracing.
+ - (void)bgCompleteFrom:(uint64_t)t_begin
+ {
+    bg_return_slot(self, _queue);
+-   for (void (^h)(id) in _scheduled) h(self);    // left here by the compositor's deferral (see commit)
+-   [_scheduled removeAllObjects];
++   [self bgDeliverScheduled];    // left here by the compositor's deferral (see commit)
+    // buffer-backed textures: the GPU's result goes back into their buffers before any completed handler reads them
+    for (BGMTLTexture *t in _linWritten) {
+       if (_status == 4) [t bgLinearWriteBack];
+@@ -2114,6 +2158,7 @@
+    [_parent release];
+    [_linSrc release];
+    if (_ncDealloc) { _ncDealloc((void *)_ncBytes, _ncLength); Block_release(_ncDealloc); }
++   free(_ncShadow);
+    [super dealloc];
+ }
+ - (BGMTLTexture *)bgRoot { BGMTLTexture *t = self; while (t->_parent) t = t->_parent; return t; }
+@@ -2199,10 +2244,21 @@
+          _surfFresh = YES;
+       }
+    }
+-   if (_ncBytes) {
+-      const unsigned o[3] = { 0, 0, 0 }, sz[3] = { _desc.width, _desc.height, 1 };
+-      if (chl_texture_replace(_tex, 0, 0, o, sz, _ncBytes, _ncLength / (_desc.height ? _desc.height : 1), 0, why, sizeof(why)) != 0)
+-         BG_LOG("no-copy texture refresh: %s\n", why);
++   if (_ncBytes && cb && _ncSeq != cb->_seq) {
++      _ncSeq = cb->_seq;
++      BOOL changed = YES;
++      if (_ncShadow) {
++         changed = memcmp(_ncShadow, _ncBytes, _ncLength) != 0;
++      } else {
++         _ncShadow = malloc(_ncLength);
++      }
++      if (changed) {
++         const unsigned o[3] = { 0, 0, 0 }, sz[3] = { _desc.width, _desc.height, 1 };
++         if (chl_texture_replace(_tex, 0, 0, o, sz, _ncBytes, _ncLength / (_desc.height ? _desc.height : 1), 0, why, sizeof(why)) != 0)
++            BG_LOG("no-copy texture refresh: %s\n", why);
++         else if (_ncShadow)
++            memcpy(_ncShadow, _ncBytes, _ncLength);
++      }
+    }
+    if (_linSrc && cb && __atomic_load_n(&_linPending, __ATOMIC_ACQUIRE) == 0 && _linSeq != cb->_seq) {
+       _linSeq = cb->_seq;

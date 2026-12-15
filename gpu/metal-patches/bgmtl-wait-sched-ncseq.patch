@@ -35,8 +35,8 @@ diff --git a/src/bgmtl.m b/src/bgmtl.m
     t->_ncDealloc = dealloc ? Block_copy(dealloc) : NULL;
 +   static unsigned nc_logged;
 +   if (__atomic_add_fetch(&nc_logged, 1, __ATOMIC_RELAXED) <= 8)
-+      BG_LOG("no-copy texture %ux%u fmt %lu: %lu bytes (%lu a row)\n", t->_desc.width, t->_desc.height,
-+             (unsigned long)[d pixelFormat], (unsigned long)length, (unsigned long)(length / (t->_desc.height ? t->_desc.height : 1)));
++      BG_LOG("no-copy texture %lux%lu fmt %lu: %lu bytes (%lu a row)\n", (unsigned long)[d width], (unsigned long)[d height],
++             (unsigned long)[d pixelFormat], (unsigned long)length, (unsigned long)(length / ([d height] ? [d height] : 1)));
     return t;
  }
  

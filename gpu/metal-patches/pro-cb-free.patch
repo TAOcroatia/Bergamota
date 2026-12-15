@@ -1,0 +1,28 @@
+diff --git a/air/chl_vk.c b/air/chl_vk.c
+index 30669c4..4921712 100644
+--- a/air/chl_vk.c
++++ b/air/chl_vk.c
+@@ -78,7 +78,7 @@ say(char *why, size_t why_size, const char *fmt, ...)
+    X(vkBindImageMemory) X(vkCreateImageView) X(vkDestroyImageView) X(vkCreateSampler) X(vkDestroySampler) \
+    X(vkCreateDescriptorSetLayout) X(vkDestroyDescriptorSetLayout) X(vkCreatePipelineLayout) X(vkDestroyPipelineLayout) \
+    X(vkCreateComputePipelines) X(vkCreateGraphicsPipelines) X(vkDestroyPipeline) \
+-   X(vkCreateCommandPool) X(vkDestroyCommandPool) X(vkResetCommandPool) X(vkAllocateCommandBuffers) \
++   X(vkCreateCommandPool) X(vkDestroyCommandPool) X(vkResetCommandPool) X(vkAllocateCommandBuffers) X(vkFreeCommandBuffers) \
+    X(vkBeginCommandBuffer) X(vkEndCommandBuffer) \
+    X(vkCmdPipelineBarrier) X(vkCmdBindPipeline) X(vkCmdPushDescriptorSetKHR) X(vkCmdPushConstants) X(vkCmdDispatch) \
+    X(vkCmdCopyBuffer) X(vkCmdFillBuffer) X(vkCmdCopyImage) X(vkCmdCopyBufferToImage) X(vkCmdCopyImageToBuffer) \
+@@ -515,6 +515,14 @@ pro_reap(struct chl_device *d, bool wait)
+          continue;
+       d->vk.vkDestroyFence(d->dev, d->pro_inflight[i].fence, NULL);
+       d->pro_inflight[i].fence = VK_NULL_HANDLE;
++      /* pro_begin makes a one-shot command buffer every time the prologue is flushed, and nothing gave it back: Turnip's
++       * command stream BO for it stayed open for the life of the process, one per submit. That is the BO leak that fills
++       * the kernel's 4096 GEM slots (backboardd-8558: 4093 live BOs / 311 MB, then "IOSurface 219 ... Cannot allocate
++       * memory" and the CA abort). The fence says the GPU is done with it: free it here, where the fence is destroyed. */
++      if (d->pro_inflight[i].cb != VK_NULL_HANDLE) {
++         d->vk.vkFreeCommandBuffers(d->dev, d->pro_pool, 1, &d->pro_inflight[i].cb);
++         d->pro_inflight[i].cb = VK_NULL_HANDLE;
++      }
+       for (unsigned k = 0; k < d->pro_inflight[i].n_held; k++)
+          obj_release(d->pro_inflight[i].held[k]);
+       free(d->pro_inflight[i].held);

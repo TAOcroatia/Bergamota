@@ -141,6 +141,10 @@ bolog_us(void)
  * BO that is never closed then names the allocator that made it instead of leaving a bare size behind.
  */
 #define LEAK_SLOTS 8192
+/* <mach/mach.h> does not promise this one (it is declared in <mach/vm_map.h>); spelled out here so the shim builds with
+ * any SDK that keeps it to itself. The name a Turnip BO carries is a string in this same address space: copy it with the
+ * kernel's own byte mover so a stale pointer cannot fault the process. */
+extern kern_return_t vm_read_overwrite(vm_map_t task, vm_address_t address, vm_size_t size, vm_address_t data, vm_size_t *out);
 static struct leak_ent {
 	uint32_t handle;
 	uint32_t size;

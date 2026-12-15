@@ -133,6 +133,169 @@ bolog_us(void)
 	return (unsigned long long)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000ull);
 }
 
+/*
+ * Leak attribution. With /private/var/tmp/drm-bolog present and TU_DEBUG=bos in /private/var/tmp/bgmtl-bb.env, Turnip names
+ * every BO it allocates (tu_bo_set_kernel_name -> GEM_INFO SET_NAME: a command stream BO carries its stream's name, a
+ * vkAllocateMemory BO "vkAllocateMemory(<n>kb)"). The kernel accepts the name and throws it away; here the live set is kept
+ * per handle and, every 20 s, what it is made of (and how much it grew since the previous report) is written to the log. A
+ * BO that is never closed then names the allocator that made it instead of leaving a bare size behind.
+ */
+#define LEAK_SLOTS 8192
+static struct leak_ent {
+	uint32_t handle;
+	uint32_t size;
+	char name[24];
+} g_leak[LEAK_SLOTS];
+static unsigned g_leak_names, g_leak_namelines;   /* SET_NAME calls seen / name lines written */
+static pthread_mutex_t g_leak_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct { char name[24]; unsigned live; unsigned long long bytes; } g_leak_prev[64];
+static unsigned g_leak_prev_n;
+static pthread_t g_leak_thread;
+static int g_leak_running;
+
+static void
+leak_new(uint32_t handle, unsigned long long size)
+{
+	struct leak_ent *e;
+
+	if (handle == 0) {
+		return;
+	}
+	e = &g_leak[(size_t)handle & (LEAK_SLOTS - 1)];   /* handles are small and dense: a collision only drops an older entry */
+	e->handle = handle;
+	e->size = (uint32_t)size;
+	e->name[0] = 0;
+}
+
+static struct leak_ent *
+leak_find(uint32_t handle)
+{
+	struct leak_ent *e = &g_leak[(size_t)handle & (LEAK_SLOTS - 1)];
+
+	return e->handle == handle ? e : NULL;
+}
+
+static void
+leak_close(uint32_t handle)
+{
+	struct leak_ent *e = leak_find(handle);
+
+	if (e != NULL) {
+		e->handle = 0;
+		e->size = 0;
+		e->name[0] = 0;
+	}
+}
+
+static void
+leak_name(uint32_t handle, const char *name)
+{
+	struct leak_ent *e = leak_find(handle);
+
+	g_leak_names++;
+	if (e == NULL || name == NULL || name[0] == 0) {
+		return;
+	}
+	strlcpy(e->name, name, sizeof(e->name));
+}
+
+static void
+leak_report(void)
+{
+	char b[1000];
+	int n;
+	unsigned live = 0, i, k, nb = 0;
+	unsigned long long bytes = 0, big[4] = { 0 };
+	struct { char name[24]; unsigned live; unsigned long long bytes; } cur[64];
+
+	memset(cur, 0, sizeof(cur));
+	pthread_mutex_lock(&g_leak_lock);
+	for (i = 0; i < LEAK_SLOTS; i++) {
+		struct leak_ent *e = &g_leak[i];
+		const char *nm;
+		if (e->handle == 0) {
+			continue;
+		}
+		nm = e->name[0] ? e->name : "(unnamed)";
+		live++;
+		bytes += e->size;
+		for (k = 0; k < nb; k++) {
+			if (strcmp(cur[k].name, nm) == 0) {
+				break;
+			}
+		}
+		if (k == nb && nb < 64) {
+			strlcpy(cur[nb].name, nm, sizeof(cur[nb].name));
+			nb++;
+		}
+		if (k < nb) {
+			cur[k].live++;
+			cur[k].bytes += e->size;
+		}
+		if (e->size > big[0]) {
+			big[3] = big[2]; big[2] = big[1]; big[1] = big[0]; big[0] = e->size;
+		} else if (e->size > big[1]) {
+			big[3] = big[2]; big[2] = big[1]; big[1] = e->size;
+		} else if (e->size > big[2]) {
+			big[3] = big[2]; big[2] = e->size;
+		} else if (e->size > big[3]) {
+			big[3] = e->size;
+		}
+	}
+	/* most numerous first: the line is truncated at 1000 characters, and the biggest bucket names the allocator */
+	for (i = 1; i < nb; i++) {
+		for (k = i; k > 0 && cur[k].live > cur[k - 1].live; k--) {
+			char tn[24];
+			unsigned tl = cur[k].live;
+			unsigned long long tb = cur[k].bytes;
+			memcpy(tn, cur[k].name, sizeof(tn));
+			memcpy(cur[k].name, cur[k - 1].name, sizeof(tn));
+			cur[k].live = cur[k - 1].live;
+			cur[k].bytes = cur[k - 1].bytes;
+			memcpy(cur[k - 1].name, tn, sizeof(tn));
+			cur[k - 1].live = tl;
+			cur[k - 1].bytes = tb;
+		}
+	}
+	pthread_mutex_unlock(&g_leak_lock);
+
+	n = snprintf(b, sizeof(b), "%llu leak live=%u bytes=%llu names=%u big=%llu,%llu,%llu", bolog_us(), live, bytes, g_leak_names,
+	    big[0], big[1], big[2]);
+	for (i = 0; i < nb && n > 0 && n < (int)sizeof(b) - 60; i++) {
+		unsigned was_live = 0;
+		for (k = 0; k < g_leak_prev_n; k++) {
+			if (strcmp(g_leak_prev[k].name, cur[i].name) == 0) {
+				was_live = g_leak_prev[k].live;
+				break;
+			}
+		}
+		if (cur[i].live == 0) {
+			continue;
+		}
+		n += snprintf(b + n, sizeof(b) - (size_t)n, " %s%s:%u/%llu", cur[i].live > was_live ? "+" : "", cur[i].name, cur[i].live,
+		    cur[i].bytes);
+	}
+	if (n > 0 && n < (int)sizeof(b) - 1) {
+		b[n++] = '\n';
+		bolog_line(b, (size_t)n);
+	}
+	g_leak_prev_n = nb < 64 ? nb : 64;
+	memcpy(g_leak_prev, cur, g_leak_prev_n * sizeof(g_leak_prev[0]));
+}
+
+static void *
+leak_reporter(void *arg)
+{
+	(void)arg;
+	for (;;) {
+		sleep(20);
+		if (g_bolog > 0) {
+			leak_report();
+		}
+	}
+	return NULL;
+}
+
 /* after a successful call: in = what was sent, out = what came back */
 static void
 bolog_call(uint32_t sel, const uint8_t *in, const uint8_t *out, size_t outsz)
@@ -160,6 +323,31 @@ bolog_call(uint32_t sel, const uint8_t *in, const uint8_t *out, size_t outsz)
 	}
 	case SWEET_GPU_SEL_GEM_INFO: {
 		const struct sweet_msm_gem_info *i = (const void *)in, *o = (const void *)out;
+		if (i->info == SWEET_MSM_INFO_SET_NAME) {
+			/* Turnip's TU_DEBUG=bos names every BO it allocates (tu_bo_set_kernel_name); the kernel accepts and
+			 * ignores the name, but it arrives here with the string in this address space: keep it for leak_report,
+			 * and log the first few (the report carries the rest). */
+			char name[64] = { 0 };
+			vm_size_t got = 0;
+			if (i->value != 0) {
+				/* not the string's fault if the pointer is stale: ask the kernel to copy, do not dereference */
+				(void)vm_read_overwrite(mach_task_self(), (vm_address_t)i->value, sizeof(name) - 1, (vm_address_t)name, &got);
+			}
+			name[sizeof(name) - 1] = 0;
+			for (char *c = name; *c; c++) {
+				if (*c == '\n' || *c == '\r') {
+					*c = ' ';
+				}
+			}
+			pthread_mutex_lock(&g_leak_lock);
+			leak_name(i->handle, name);
+			pthread_mutex_unlock(&g_leak_lock);
+			if (g_leak_namelines++ < 200) {
+				n = snprintf(b, sizeof(b), "%llu name h=%u %s\n", bolog_us(), i->handle, name);
+				break;
+			}
+			return;
+		}
 		if (i->info != SWEET_MSM_INFO_GET_IOVA || outsz < sizeof(*o)) {
 			return;
 		}
@@ -211,6 +399,9 @@ bolog_fail(uint32_t sel, const uint8_t *in, kern_return_t kr)
 		unsigned live = __atomic_load_n(&g_bo_new, __ATOMIC_RELAXED) - __atomic_load_n(&g_bo_close, __ATOMIC_RELAXED);
 		n = snprintf(b, sizeof(b), "%llu new FAIL size=%llu kr=%#x errno=%d live=%d\n", bolog_us(),
 		    (unsigned long long)i->size, (unsigned)kr, io_errno(kr), (int)live);
+	} else if (sel == SWEET_GPU_SEL_GEM_CLOSE) {
+		const struct sweet_gem_close *i = (const void *)in;
+		n = snprintf(b, sizeof(b), "%llu close FAIL h=%u kr=%#x\n", bolog_us(), i->handle, (unsigned)kr);
 	} else if (g_trace) {
 		n = snprintf(b, sizeof(b), "%llu sel=%#x FAIL kr=%#x\n", bolog_us(), sel, (unsigned)kr);
 	}
@@ -255,6 +446,9 @@ connect_once(void)
 		}
 		g_trace = getenv("SWEET_DRM_TRACE") != NULL;
 		bolog_open();
+		if (g_bolog > 0 && !g_leak_running) {
+			g_leak_running = pthread_create(&g_leak_thread, NULL, leak_reporter, NULL) == 0;
+		}
 		io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(SWEET_GPU_SERVICE_NAME));
 		if (svc != IO_OBJECT_NULL) {
 			if (IOServiceOpen(svc, mach_task_self(), 0, &g_conn) != KERN_SUCCESS) {
@@ -398,9 +592,19 @@ sweet_call(uint32_t sel, void *data, size_t size)
 	}
 	if (kr == KERN_SUCCESS && sel == SWEET_GPU_SEL_GEM_NEW) {
 		__atomic_add_fetch(&g_bo_new, 1, __ATOMIC_RELAXED);
+		if (g_bolog > 0 && outsz >= sizeof(struct sweet_msm_gem_new)) {
+			pthread_mutex_lock(&g_leak_lock);
+			leak_new(((const struct sweet_msm_gem_new *)out)->handle, ((const struct sweet_msm_gem_new *)in)->size);
+			pthread_mutex_unlock(&g_leak_lock);
+		}
 	}
 	if (kr == KERN_SUCCESS && sel == SWEET_GPU_SEL_GEM_CLOSE) {
 		__atomic_add_fetch(&g_bo_close, 1, __ATOMIC_RELAXED);
+		if (g_bolog > 0) {
+			pthread_mutex_lock(&g_leak_lock);
+			leak_close(((const struct sweet_gem_close *)in)->handle);
+			pthread_mutex_unlock(&g_leak_lock);
+		}
 	}
 	if (kr == KERN_SUCCESS && g_bolog > 0) {
 		bolog_call(sel, in, out, outsz);

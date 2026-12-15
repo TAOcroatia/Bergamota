@@ -1,0 +1,378 @@
+diff --git a/air/chl.h b/air/chl.h
+index 185e67f..d7f515f 100644
+--- a/air/chl.h
++++ b/air/chl.h
+@@ -182,6 +182,9 @@ struct chl_cmdbuf *chl_cmdbuf_create(struct chl_device *dev, char *why, size_t w
+ typedef void (*chl_done_fn)(void *ctx, int status, const char *why);
+ int chl_cmdbuf_commit(struct chl_cmdbuf *cb, chl_done_fn done, void *ctx, char *why, size_t why_size);
+ int chl_cmdbuf_wait(struct chl_cmdbuf *cb, char *why, size_t why_size);   /* after commit */
++/* Cumulative nanoseconds inside chl_cmdbuf_commit: render end + barrier + vkEndCommandBuffer, the prologue submit, and
++ * vkQueueSubmit (Turnip's submit path runs inline here). n = command buffers committed, prologue = prologues submitted. */
++void chl_commit_stats(uint64_t *end, uint64_t *pro, uint64_t *queue, unsigned long *n, unsigned long *prologue);
+ void chl_cmdbuf_release(struct chl_cmdbuf *cb);   /* before commit: discards; after: when complete */
+ 
+ enum chl_stage { CHL_STAGE_VERTEX = 0, CHL_STAGE_FRAGMENT = 1, CHL_STAGE_COMPUTE = 0 };
+diff --git a/air/chl_vk.c b/air/chl_vk.c
+index 4921712..5bcaf0a 100644
+--- a/air/chl_vk.c
++++ b/air/chl_vk.c
+@@ -477,6 +477,20 @@ void chl_depth_stencil_release(struct chl_depth_stencil *d) { obj_release(d ? &d
+ /* ---------------------------------------------------------------------------------------------------------------------
+  * The prologue: layout transitions and uploads that every later submission must find done
+  */
++/* Where a commit's time goes (bgmtl.m's "split" line): the render pass end + the final barrier + vkEndCommandBuffer, the
++ * prologue submit (layout transitions and uploads that must land first), and vkQueueSubmit itself (which, on this kernel,
++ * runs Turnip's whole submit path inline: tu_queue_submit -> msm_queue_submit -> libdrm -> the ioctl). Accumulated, read
++ * and reset by the caller. */
++static uint64_t g_st_end, g_st_pro, g_st_queue;
++static unsigned long g_st_n, g_st_prologue;
++static uint64_t
++now_ns(void)
++{
++   struct timespec t;
++   clock_gettime(CLOCK_MONOTONIC, &t);
++   return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
++}
++
+ static VkCommandBuffer
+ pro_begin(struct chl_device *d)
+ {
+@@ -559,6 +573,7 @@ pro_submit_locked(struct chl_device *d)
+       return VK_ERROR_OUT_OF_HOST_MEMORY;
+    VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, 0, NULL, NULL, 1, &d->pro_cb, 0, NULL };
+    VkResult r = d->vk.vkQueueSubmit(d->queue, 1, &si, fence);
++   __atomic_add_fetch(&g_st_prologue, 1, __ATOMIC_RELAXED);
+    d->pro_inflight[slot].fence = fence;
+    d->pro_inflight[slot].cb = d->pro_cb;
+    d->pro_inflight[slot].held = d->pro_held;
+@@ -2007,10 +2022,21 @@ cb_recycle(struct chl_cmdbuf *cb)
+    pthread_mutex_unlock(&d->free_lock);
+ }
+ 
++void
++chl_commit_stats(uint64_t *end, uint64_t *pro, uint64_t *queue, unsigned long *n, unsigned long *prologue)
++{
++   *end = __atomic_load_n(&g_st_end, __ATOMIC_RELAXED);
++   *pro = __atomic_load_n(&g_st_pro, __ATOMIC_RELAXED);
++   *queue = __atomic_load_n(&g_st_queue, __ATOMIC_RELAXED);
++   *n = __atomic_load_n(&g_st_n, __ATOMIC_RELAXED);
++   *prologue = __atomic_load_n(&g_st_prologue, __ATOMIC_RELAXED);
++}
++
+ int
+ chl_cmdbuf_commit(struct chl_cmdbuf *cb, chl_done_fn done, void *ctx, char *why, size_t why_size)
+ {
+    struct chl_device *d = cb->dev;
++   uint64_t t0 = now_ns();
+    if (cb->enc == ENC_RENDER)
+       chl_render_end(cb);
+    cb->enc = ENC_NONE;
+@@ -2021,15 +2047,22 @@ chl_cmdbuf_commit(struct chl_cmdbuf *cb, chl_done_fn done, void *ctx, char *why,
+    cb->done_fn = done;
+    cb->done_ctx = ctx;
+    cb->committed = true;
++   uint64_t t1 = now_ns();
+ 
+    pthread_mutex_lock(&d->queue_lock);
+    pthread_mutex_lock(&d->pro_lock);
+    VkResult r = pro_submit_locked(d);
+    pthread_mutex_unlock(&d->pro_lock);
++   uint64_t t2 = now_ns();
+    if (r == VK_SUCCESS) {
+       VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, 0, NULL, NULL, 1, &cb->cb, 0, NULL };
+       r = d->vk.vkQueueSubmit(d->queue, 1, &si, cb->fence);
+    }
++   uint64_t t3 = now_ns();
++   __atomic_add_fetch(&g_st_end, t1 - t0, __ATOMIC_RELAXED);
++   __atomic_add_fetch(&g_st_pro, t2 - t1, __ATOMIC_RELAXED);
++   __atomic_add_fetch(&g_st_queue, t3 - t2, __ATOMIC_RELAXED);
++   __atomic_add_fetch(&g_st_n, 1, __ATOMIC_RELAXED);
+    if (r == VK_SUCCESS) {
+       pthread_mutex_lock(&d->done_lock);
+       cb->next_inflight = NULL;
+diff --git a/src/bgmtl.m b/src/bgmtl.m
+index bc83800..be01949 100644
+--- a/src/bgmtl.m
++++ b/src/bgmtl.m
+@@ -516,6 +516,9 @@ bg_install_fallback(Class c)
+    int _schedLeft;                                         // _sched was left (once)
+    os_unfair_lock _schedLock;                              // guards _scheduled additions against delivery
+    int _slotReturned;                                      // the base queue's in-flight slot given back (bg_return_slot)
++   os_unfair_lock _presentLock;                            // guards _presented against an early present (BGMtl.present-early)
++   int _presented;                                         // the drawables were presented (once)
++   uint64_t _t_commit;                                     // commit entry, for the present line
+    NSMutableSet *_linWritten;                              // buffer-backed textures this command buffer writes
+    NSMutableSet *_written;                                 // textures rendered or resolved into (IOSurface sync, XR10 write-back)
+    NSMutableSet *_noCopy;                                  // no-copy buffers it binds (refreshed at commit)
+@@ -530,6 +533,7 @@ bg_install_fallback(Class c)
+ - (void)bgFailWith:(NSString *)why code:(NSInteger)code;
+ - (void)bgCompleteFrom:(uint64_t)t_begin;
+ - (void)bgDeliverScheduled;
++- (void)bgPresent;
+ @end
+ 
+ @interface BGMTLComputeEncoder : _MTLCommandEncoder {
+@@ -1507,6 +1511,7 @@ bg_return_slot(BGMTLCommandBuffer *cb, BGMTLCommandQueue *queue)
+    _done = dispatch_group_create();
+    _sched = dispatch_group_create();
+    _schedLock = OS_UNFAIR_LOCK_INIT;
++   _presentLock = OS_UNFAIR_LOCK_INIT;
+    _status = 1;   // MTLCommandBufferStatusEnqueued
+    _seq = __atomic_add_fetch(&g_bg_cb_seq, 1, __ATOMIC_RELAXED);
+    char why[256] = { 0 };
+@@ -1586,9 +1591,33 @@ bg_return_slot(BGMTLCommandBuffer *cb, BGMTLCommandQueue *queue)
+    [_noCopy addObject:b];
+ }
+ 
++// /private/var/tmp/bgmtl.present-early (or BGMTL_PRESENT_EARLY=1), compositor only: present the drawables as soon as the
++// submission is in (not when the GPU finishes), so CoreAnimation gets its drawable back and encodes the next frame while the
++// GPU draws this one. The kernel's swap gate holds the scanout of a frame whose fence has not passed (sweetfb 0229/0240), and
++// the surfaces still in use stay held, so this is the order the display path was written for.
++static int
++bg_present_early(void)
++{
++   static int on = -1;
++   if (on < 0)
++      on = getenv("BGMTL_BB") != NULL &&
++           ((getenv("BGMTL_PRESENT_EARLY") && getenv("BGMTL_PRESENT_EARLY")[0] == '1') ||
++            access("/private/var/tmp/bgmtl.present-early", F_OK) == 0);
++   return on;
++}
++
+ // Per-second timing of commits (the compositor): how a frame's time splits into CoreAnimation's own work, encoding (from the
+ // first encoder to the commit), submission and the wait for the GPU. One line a second in bgmtl.log; off unless
+ // /private/var/tmp/bgmtl.perf exists when the process starts.
++// Where the encode and the commit go (the perf line only splits them from CoreAnimation): the render pass setup, texture
++// binds (surface imports, the pool, uploads), draws, pipeline and buffer binds accumulate here, and chl_cmdbuf_commit's
++// end/prologue/queue parts come from chl_commit_stats(); libdrm's submit ioctl from sweet_drm_submit_stats().
++static uint64_t g_enc_pass, g_enc_tex, g_enc_draw, g_enc_pipe, g_enc_buf, g_wb, g_imp;
++static inline uint64_t
++bg_ns(void)
++{
++   return clock_gettime_nsec_np(CLOCK_MONOTONIC);
++}
+ static void
+ bg_perf_note(uint64_t t_first, uint64_t t_begin, uint64_t t_flushed, uint64_t t_done, unsigned ndraw)
+ {
+@@ -1629,6 +1658,37 @@ bg_perf_note(uint64_t t_first, uint64_t t_begin, uint64_t t_flushed, uint64_t t_
+          bgmtl_note_line(line);
+          g_texpool_hits = g_texpool_misses = 0;
+       }
++      {
++         /* where the encode and the commit go: per-command-buffer milliseconds (the perf line's encode/submit) */
++         static uint64_t l_ce, l_cp, l_cq, l_pass, l_tex, l_draw, l_pipe, l_buf, l_dr, l_wb, l_imp;
++         static unsigned long l_cn, l_copen, l_dn, l_db;
++         static void (*drm_stats)(uint64_t *, uint64_t *, unsigned long *, unsigned long *, unsigned long *);
++         static int drm_tried;
++         uint64_t ce = 0, cp = 0, cq = 0, dm = 0, dx = 0;
++         unsigned long cn = 0, copen = 0, dn = 0, db = 0, dxb = 0;
++         chl_commit_stats(&ce, &cp, &cq, &cn, &copen);
++         if (!drm_tried) {
++            drm_tried = 1;
++            void *p = dlsym(RTLD_DEFAULT, "sweet_drm_submit_stats");
++            if (p) memcpy(&drm_stats, &p, sizeof(p));
++         }
++         if (drm_stats) drm_stats(&dm, &dx, &dn, &db, &dxb);
++         double per = n ? 1.0 / n : 0.0;
++         snprintf(line, sizeof(line),
++                  "split: per cbuf ms pass %.2f att %.2f tex %.2f draw %.2f pipe %.2f buf %.2f wb %.2f | commit end %.2f pro %.2f queue %.2f "
++                  "(prologue %lu/%lu) | drm %.2f ms %.0f bos, %lu submits, max %.2f ms",
++                  (g_enc_pass - l_pass) * 1e-6 * per, (g_imp - l_imp) * 1e-6 * per, (g_enc_tex - l_tex) * 1e-6 * per,
++                  (g_enc_draw - l_draw) * 1e-6 * per,
++                  (g_enc_pipe - l_pipe) * 1e-6 * per, (g_enc_buf - l_buf) * 1e-6 * per, (g_wb - l_wb) * 1e-6 * per,
++                  (ce - l_ce) * 1e-6 * per,
++                  (cp - l_cp) * 1e-6 * per, (cq - l_cq) * 1e-6 * per, copen - l_copen, cn - l_cn,
++                  (dm - l_dr) * 1e-6 * per, dn > l_dn ? (double)(db - l_db) / (dn - l_dn) : 0.0, dn - l_dn, (double)dxb * 1e-6);
++         bgmtl_note_line(line);
++         l_ce = ce; l_cp = cp; l_cq = cq; l_cn = cn; l_copen = copen;
++         l_pass = g_enc_pass; l_tex = g_enc_tex; l_draw = g_enc_draw; l_pipe = g_enc_pipe; l_buf = g_enc_buf; l_wb = g_wb;
++         l_imp = g_imp;
++         l_dr = dm; l_dn = dn; l_db = db;
++      }
+       burst_ns = burst_frames = bin[0] = bin[1] = bin[2] = bin[3] = 0;
+       win_start = t_done; n = draws = enc = sub = wait = gap = enc_max = wait_max = 0;
+    }
+@@ -1657,6 +1717,7 @@ bg_cmdbuf_done(void *ctx, int status, const char *why)
+    __atomic_add_fetch(&g_bg_commit_seq, 1, __ATOMIC_RELAXED);
+    bgmtl_note_committed();
+    uint64_t t_begin = clock_gettime_nsec_np(CLOCK_MONOTONIC);
++   _t_commit = t_begin;
+    dispatch_group_enter(_done);
+    dispatch_group_enter(_sched);
+    __atomic_store_n(&_schedDone, 0, __ATOMIC_RELEASE);
+@@ -1696,6 +1757,7 @@ bg_cmdbuf_done(void *ctx, int status, const char *why)
+          return;   // bg_cmdbuf_done ran with the failure
+       ctx->t_flushed = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+       if (!defer_scheduled) [self bgDeliverScheduled];
++      if (bg_present_early()) [self bgPresent];
+       return;
+    }
+    [self bgCompleteFrom:t_begin];
+@@ -1744,6 +1806,34 @@ bg_idle_trim_schedule(void)
+    if (__atomic_exchange_n(&_schedLeft, 1, __ATOMIC_ACQ_REL) == 0) dispatch_group_leave(_sched);
+ }
+ 
++// Hands the drawables to CoreAnimation once: at submission with bg_present_early() (compositor), otherwise from the
++// completion below. Both paths may race for it; the lock makes the first one (and only that one) present.
++- (void)bgPresent
++{
++   os_unfair_lock_lock(&_presentLock);
++   if (_presented || ![_presents count]) {
++      os_unfair_lock_unlock(&_presentLock);
++      return;
++   }
++   _presented = 1;
++   NSArray *pending = [_presents copy];
++   [_presents removeAllObjects];
++   os_unfair_lock_unlock(&_presentLock);
++   uint64_t t_end = clock_gettime_nsec_np(CLOCK_MONOTONIC);
++   char line[200];
++   snprintf(line, sizeof(line), "present: %u presents, %u draws, %.1f ms after commit began, at %.3f s", (unsigned)[pending count],
++            _draws, (t_end - _t_commit) / 1e6, t_end / 1e9);
++   bgmtl_note_present(line);
++   for (NSArray *p in pending) {
++      id dr = p[0];
++      double at = [p[1] doubleValue], after = [p[2] doubleValue];
++      if (at > 0 && [dr respondsToSelector:@selector(presentAtTime:)]) [dr presentAtTime:at];
++      else if (after > 0 && [dr respondsToSelector:@selector(presentAfterMinimumDuration:)]) [dr presentAfterMinimumDuration:after];
++      else [dr present];
++   }
++   [pending release];
++}
++
+ // What follows a completed (or failed) command buffer; run on chl's completion thread, or inline when tracing.
+ - (void)bgCompleteFrom:(uint64_t)t_begin
+ {
+@@ -1751,7 +1841,9 @@ bg_idle_trim_schedule(void)
+    [self bgDeliverScheduled];    // left here by the compositor's deferral (see commit)
+    // buffer-backed textures: the GPU's result goes back into their buffers before any completed handler reads them
+    for (BGMTLTexture *t in _linWritten) {
++      uint64_t t0 = bg_ns();
+       if (_status == 4) [t bgLinearWriteBack];
++      g_wb += bg_ns() - t0;
+       [t bgLinearPending:-1];
+    }
+    [_linWritten removeAllObjects];
+@@ -1782,27 +1874,13 @@ bg_idle_trim_schedule(void)
+             BG_LOG("own canvas drawn: IOSurface %u (%u textures in the buffer)\n",
+                    [(BGMTLTexture *)t iosurface] ? (unsigned)IOSurfaceGetID((IOSurfaceRef)[(BGMTLTexture *)t iosurface]) : 0u,
+                    (unsigned)[_written count]);
++         uint64_t t0 = bg_ns();
+          [t bgSurfaceWriteBack];
++         g_wb += bg_ns() - t0;
+       }
+    }
+-   if (_status == 4 && [_presents count]) {
+-      uint64_t t_end = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+-      char line[200];
+-      snprintf(line, sizeof(line), "present: %u presents, %u draws, commit %.1f ms, at %.3f s", (unsigned)[_presents count], _draws,
+-               (t_end - t_begin) / 1e6, t_end / 1e9);
+-      bgmtl_note_present(line);
+-   }
+    if (_status == 4) bgmtl_note_completed();
+-   if (_status == 4) {
+-      for (NSArray *p in _presents) {
+-         id dr = p[0];
+-         double at = [p[1] doubleValue], after = [p[2] doubleValue];
+-         if (at > 0 && [dr respondsToSelector:@selector(presentAtTime:)]) [dr presentAtTime:at];
+-         else if (after > 0 && [dr respondsToSelector:@selector(presentAfterMinimumDuration:)]) [dr presentAfterMinimumDuration:after];
+-         else [dr present];
+-      }
+-   }
+-   [_presents removeAllObjects];
++   if (_status == 4) [self bgPresent];
+    [_written removeAllObjects];
+    for (void (^h)(id) in _completed) h(self);
+    [_completed removeAllObjects];
+@@ -1841,14 +1919,18 @@ static void
+ bg_bind_buffer(BGMTLCommandBuffer *cb, unsigned stage, NSUInteger index, id buffer, NSUInteger offset)
+ {
+    if (index >= BG_MAX_BINDINGS || !cb->_ccb) return;
++   uint64_t t0 = bg_ns();
+    if (buffer) [cb bgUses:(BGMTLBuffer *)buffer];
+    chl_set_buffer(cb->_ccb, stage, (unsigned)index, buffer ? [(BGMTLBuffer *)buffer chlBuffer] : NULL, offset);
++   g_enc_buf += bg_ns() - t0;
+ }
+ static void
+ bg_bind_texture(BGMTLCommandBuffer *cb, unsigned stage, NSUInteger index, id texture)
+ {
+    if (index >= BG_MAX_TEX || !cb->_ccb) return;
++   uint64_t t0 = bg_ns();
+    chl_set_texture(cb->_ccb, stage, (unsigned)index, texture ? [(BGMTLTexture *)texture chlTextureFor:cb] : NULL);
++   g_enc_tex += bg_ns() - t0;
+ }
+ static void
+ bg_bind_sampler(BGMTLCommandBuffer *cb, unsigned stage, NSUInteger index, id sampler)
+@@ -2509,7 +2591,9 @@ bg_bind_sampler(BGMTLCommandBuffer *cb, unsigned stage, NSUInteger index, id sam
+ static void
+ bg_attachment(BGMTLCommandBuffer *cb, MTLRenderPassAttachmentDescriptor *a, struct chl_attachment *out)
+ {
++   uint64_t t0 = bg_ns();
+    out->texture = [(BGMTLTexture *)[a texture] chlTextureFor:cb];
++   g_imp += bg_ns() - t0;
+    out->level = (unsigned)[a level];
+    out->slice = (unsigned)([a slice] + [a depthPlane]);
+    out->load_action = (unsigned)[a loadAction];
+@@ -2550,7 +2634,9 @@ bg_attachment(BGMTLCommandBuffer *cb, MTLRenderPassAttachmentDescriptor *a, stru
+    }
+    if ([d respondsToSelector:@selector(renderTargetWidth)]) { rp.width = (unsigned)[d renderTargetWidth]; rp.height = (unsigned)[d renderTargetHeight]; }
+    char why[512] = { 0 };
++   uint64_t t0 = bg_ns();
+    _open = chl_render_begin(cb->_ccb, &rp, why, sizeof(why)) == 0;
++   g_enc_pass += bg_ns() - t0;
+    if (!_open) [cb bgSkip:"render pass" why:why];
+    return self;
+ }
+@@ -2558,7 +2644,11 @@ bg_attachment(BGMTLCommandBuffer *cb, MTLRenderPassAttachmentDescriptor *a, stru
+ - (void)setRenderPipelineState:(id)s
+ {
+    _pipeline = s;
+-   if (_open && s) chl_set_render_pipeline(_cb->_ccb, ((BGMTLRenderPipeline *)s)->_p);
++   if (_open && s) {
++      uint64_t t0 = bg_ns();
++      chl_set_render_pipeline(_cb->_ccb, ((BGMTLRenderPipeline *)s)->_p);
++      g_enc_pipe += bg_ns() - t0;
++   }
+    BG_TRACE("setPipeline %s\n", s ? ((BGMTLRenderPipeline *)s)->_names : "-");
+ }
+ - (void)setVertexBuffer:(id)b offset:(NSUInteger)o atIndex:(NSUInteger)i { if (i < BG_MAX_BINDINGS) _vbuf[i] = b; bg_bind_buffer(_cb, CHL_STAGE_VERTEX, i, b, o); }
+@@ -2572,11 +2662,21 @@ bg_attachment(BGMTLCommandBuffer *cb, MTLRenderPassAttachmentDescriptor *a, stru
+ { for (NSUInteger k = 0; k < r.length; k++) [self setFragmentBuffer:b[k] offset:o[k] atIndex:r.location + k]; }
+ - (void)setVertexBytes:(const void *)bytes length:(NSUInteger)l atIndex:(NSUInteger)i
+ {
+-   if (_cb->_ccb && i < BG_MAX_BINDINGS) { _vbuf[i] = nil; chl_set_bytes(_cb->_ccb, CHL_STAGE_VERTEX, (unsigned)i, bytes, l); }
++   if (_cb->_ccb && i < BG_MAX_BINDINGS) {
++      _vbuf[i] = nil;
++      uint64_t t0 = bg_ns();
++      chl_set_bytes(_cb->_ccb, CHL_STAGE_VERTEX, (unsigned)i, bytes, l);
++      g_enc_buf += bg_ns() - t0;
++   }
+ }
+ - (void)setFragmentBytes:(const void *)bytes length:(NSUInteger)l atIndex:(NSUInteger)i
+ {
+-   if (_cb->_ccb && i < BG_MAX_BINDINGS) { _fbuf[i] = nil; chl_set_bytes(_cb->_ccb, CHL_STAGE_FRAGMENT, (unsigned)i, bytes, l); }
++   if (_cb->_ccb && i < BG_MAX_BINDINGS) {
++      _fbuf[i] = nil;
++      uint64_t t0 = bg_ns();
++      chl_set_bytes(_cb->_ccb, CHL_STAGE_FRAGMENT, (unsigned)i, bytes, l);
++      g_enc_buf += bg_ns() - t0;
++   }
+ }
+ - (void)setVertexTexture:(id)t atIndex:(NSUInteger)i { bg_bind_texture(_cb, CHL_STAGE_VERTEX, i, t); }
+ - (void)setFragmentTexture:(id)t atIndex:(NSUInteger)i
+@@ -2626,6 +2726,7 @@ bg_attachment(BGMTLCommandBuffer *cb, MTLRenderPassAttachmentDescriptor *a, stru
+    if (!_pipeline) { BG_LOG("draw with no pipeline\n"); return; }
+    char why[512] = { 0 };
+    int rc;
++   uint64_t t0 = bg_ns();
+    if (ib) {
+       [_cb bgUses:ib];
+       rc = chl_draw_indexed(_cb->_ccb, (unsigned)prim, (unsigned)count, (unsigned)it, [(BGMTLBuffer *)ib chlBuffer], io, (unsigned)inst,
+@@ -2633,6 +2734,7 @@ bg_attachment(BGMTLCommandBuffer *cb, MTLRenderPassAttachmentDescriptor *a, stru
+    } else {
+       rc = chl_draw(_cb->_ccb, (unsigned)prim, (unsigned)start, (unsigned)count, (unsigned)inst, (unsigned)bi, why, sizeof(why));
+    }
++   g_enc_draw += bg_ns() - t0;
+    if (rc != 0) [_cb bgSkip:_pipeline->_names why:why];
+    else _cb->_draws++;
+ }

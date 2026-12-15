@@ -1080,6 +1080,20 @@ EXPORT int drmSyncobjImportSyncFile(int fd, uint32_t handle, int sync_file_fd) {
  * signaled or pending (the ring is in order); out syncobjs become pending on the submit's fence. A submit with no command (Turnip
  * signals semaphores that way) is not sent: its fence is the last submitted one.
  */
+/* Where a submit's time goes (Chlorophyll's "split" line in bgmtl.log): the kernel round trip sweet_call makes for GEM_SUBMIT,
+ * how many there were, the BOs each carried and the slowest one. Turnip hands the kernel every live BO (nr_bos =
+ * submit_bo_count), so the BO count is what makes a submit expensive. Read and reset by the caller. */
+static uint64_t g_sub_ns, g_sub_max, g_sub_bos;
+static unsigned long g_sub_n, g_sub_bomax;
+EXPORT void
+sweet_drm_submit_stats(uint64_t *ns, uint64_t *max, unsigned long *n, unsigned long *bos, unsigned long *bomax)
+{
+	*ns = __atomic_load_n(&g_sub_ns, __ATOMIC_RELAXED);
+	*max = __atomic_load_n(&g_sub_max, __ATOMIC_RELAXED);
+	*n = __atomic_load_n(&g_sub_n, __ATOMIC_RELAXED);
+	*bos = __atomic_load_n(&g_sub_bos, __ATOMIC_RELAXED);
+	*bomax = __atomic_load_n(&g_sub_bomax, __ATOMIC_RELAXED);
+}
 static int
 sweet_submit(void *data, unsigned long size)
 {
@@ -1129,7 +1143,16 @@ sweet_submit(void *data, unsigned long size)
 		k.fence = info.last_fence;
 		k.fence_fd = -1;
 	} else {
+		int64_t t0 = mono_ns();
 		r = sweet_call(SWEET_GPU_SEL_GEM_SUBMIT, &k, sizeof(k));
+		uint64_t dt = (uint64_t)(mono_ns() - t0);
+		__atomic_add_fetch(&g_sub_ns, dt, __ATOMIC_RELAXED);
+		__atomic_add_fetch(&g_sub_bos, k.nr_bos, __ATOMIC_RELAXED);
+		__atomic_add_fetch(&g_sub_n, 1, __ATOMIC_RELAXED);
+		if (dt > __atomic_load_n(&g_sub_max, __ATOMIC_RELAXED))
+			__atomic_store_n(&g_sub_max, dt, __ATOMIC_RELAXED);
+		if (k.nr_bos > __atomic_load_n(&g_sub_bomax, __ATOMIC_RELAXED))
+			__atomic_store_n(&g_sub_bomax, k.nr_bos, __ATOMIC_RELAXED);
 	}
 	if (r) {
 		return r;

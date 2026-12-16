@@ -235,7 +235,7 @@ index 4921712..c7ed7ee 100644
        pthread_mutex_lock(&d->done_lock);
        cb->next_inflight = NULL;
 diff --git a/src/bgmtl.m b/src/bgmtl.m
-index bc83800..a1422d9 100644
+index bc83800..a877363 100644
 --- a/src/bgmtl.m
 +++ b/src/bgmtl.m
 @@ -198,6 +198,18 @@ bg_xr10log(void)
@@ -348,7 +348,7 @@ index bc83800..a1422d9 100644
 +         /* where the encode and the commit go: per-command-buffer milliseconds (the perf line's encode/submit) */
 +         static uint64_t l_ce, l_cp, l_cq, l_pass, l_tex, l_draw, l_pipe, l_buf, l_dr, l_wb, l_imp, l_qcpu;
 +         static uint64_t l_reap, l_fence, l_proq, l_now;
-+         static unsigned long l_cn, l_copen, l_dn, l_db, l_nnow, l_qv, l_qi;
++         static unsigned long l_cn, l_copen, l_dn, l_db, l_nnow;
 +         static void (*drm_stats)(uint64_t *, uint64_t *, unsigned long *, unsigned long *, unsigned long *);
 +         static int drm_tried;
 +         uint64_t ce = 0, cp = 0, cq = 0, dm = 0, dx = 0, qcpu = 0;
@@ -388,14 +388,14 @@ index bc83800..a1422d9 100644
 +                     (g_tex_refresh - l_r) * 1e-6 * per, (g_tex_set - l_s) * 1e-6 * per, (g_tex_flush - l_fl) * 1e-6 * per,
 +                     g_tex_nflush - l_nfl, (g_tex_xr - l_x) * 1e-6 * per, g_tex_nxr - l_nx, (g_tex_copy - l_cp) * 1e-6 * per,
 +                     g_tex_ncopy - l_ncp, (g_tex_nc - l_nco) * 1e-6 * per, g_tex_nnc - l_nnco, (g_tex_lin - l_li) * 1e-6 * per,
-+                     g_tex_nlin - l_nli, g_tex_nlinskip - l_nlisk, n);
++                     g_tex_nlin - l_nli, g_tex_nlinskip - l_nlisk, (unsigned long)n);
 +            bgmtl_note_line(l2);
 +            l_r = g_tex_refresh; l_s = g_tex_set; l_fl = g_tex_flush; l_x = g_tex_xr; l_cp = g_tex_copy; l_nco = g_tex_nc;
 +            l_li = g_tex_lin;
 +            l_nfl = g_tex_nflush; l_nx = g_tex_nxr; l_ncp = g_tex_ncopy; l_nnco = g_tex_nnc; l_nli = g_tex_nlin;
 +            l_nlisk = g_tex_nlinskip;
 +         }
-+         l_ce = ce; l_cp = cp; l_cq = cq; l_cn = cn; l_copen = copen; l_qcpu = qcpu; l_qv = qv; l_qi = qi;
++         l_ce = ce; l_cp = cp; l_cq = cq; l_cn = cn; l_copen = copen; l_qcpu = qcpu;
 +         l_pass = g_enc_pass; l_tex = g_enc_tex; l_draw = g_enc_draw; l_pipe = g_enc_pipe; l_buf = g_enc_buf; l_wb = g_wb;
 +         l_imp = g_imp;
 +         l_reap = it.reap; l_fence = it.fence; l_proq = it.proq; l_now = it.now; l_nnow = it.nnow;

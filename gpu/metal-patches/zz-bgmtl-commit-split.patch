@@ -1,8 +1,8 @@
 diff --git a/air/chl.h b/air/chl.h
-index 185e67f..7fe4b57 100644
+index 185e67f..87d6099 100644
 --- a/air/chl.h
 +++ b/air/chl.h
-@@ -182,6 +182,15 @@ struct chl_cmdbuf *chl_cmdbuf_create(struct chl_device *dev, char *why, size_t w
+@@ -182,6 +182,18 @@ struct chl_cmdbuf *chl_cmdbuf_create(struct chl_device *dev, char *why, size_t w
  typedef void (*chl_done_fn)(void *ctx, int status, const char *why);
  int chl_cmdbuf_commit(struct chl_cmdbuf *cb, chl_done_fn done, void *ctx, char *why, size_t why_size);
  int chl_cmdbuf_wait(struct chl_cmdbuf *cb, char *why, size_t why_size);   /* after commit */
@@ -15,11 +15,14 @@ index 185e67f..7fe4b57 100644
 + * as a whole (immediate copies and uploads, each of which also waits for the GPU). */
 +struct chl_inner_timing { uint64_t reap, fence, proq, now; unsigned long nnow; };
 +void chl_inner_stats(struct chl_inner_timing *t);
++/* Where a texture upload (chl_texture_replace) goes: its staging buffer allocation, the row copy into it, recording the
++ * copy command in the prologue, the bytes uploaded and the number of uploads. */
++void chl_replace_stats(uint64_t *alloc, uint64_t *copy, uint64_t *rec, uint64_t *bytes, unsigned long *n);
  void chl_cmdbuf_release(struct chl_cmdbuf *cb);   /* before commit: discards; after: when complete */
  
  enum chl_stage { CHL_STAGE_VERTEX = 0, CHL_STAGE_FRAGMENT = 1, CHL_STAGE_COMPUTE = 0 };
 diff --git a/air/chl_vk.c b/air/chl_vk.c
-index 4921712..c7ed7ee 100644
+index 4921712..745d5df 100644
 --- a/air/chl_vk.c
 +++ b/air/chl_vk.c
 @@ -6,6 +6,7 @@
@@ -39,7 +42,7 @@ index 4921712..c7ed7ee 100644
     bool committed, done, failed;
     chl_done_fn done_fn;
     void *done_ctx;
-@@ -477,6 +480,38 @@ void chl_depth_stencil_release(struct chl_depth_stencil *d) { obj_release(d ? &d
+@@ -477,6 +480,41 @@ void chl_depth_stencil_release(struct chl_depth_stencil *d) { obj_release(d ? &d
  /* ---------------------------------------------------------------------------------------------------------------------
   * The prologue: layout transitions and uploads that every later submission must find done
   */
@@ -53,6 +56,9 @@ index 4921712..c7ed7ee 100644
 + * vkCreateFence, its vkQueueSubmit; and every run_now (which also waits for the GPU) as a whole. */
 +static uint64_t g_st_reap, g_st_fence, g_st_proq, g_st_now;
 +static unsigned long g_st_nnow;
++/* chl_texture_replace's steps, for the texture upload bucket: staging buffer allocation, row copy, prologue copy record. */
++static uint64_t g_rep_alloc, g_rep_copy, g_rep_rec, g_rep_bytes;
++static unsigned long g_rep_n;
 +/* What vkQueueSubmit itself costs: the thread's own processor time inside it (a wall-clock 8 ms that is 0.5 ms of CPU is a
 + * descheduled or sleeping thread, not work). Darwin has no per-thread getrusage(RUSAGE_THREAD); Mach's thread_info is
 + * the per-thread user+system time there (pthread_mach_thread_np needs no port reference of its own to release). */
@@ -78,7 +84,7 @@ index 4921712..c7ed7ee 100644
  static VkCommandBuffer
  pro_begin(struct chl_device *d)
  {
-@@ -540,12 +575,14 @@ pro_submit_locked(struct chl_device *d)
+@@ -540,12 +578,14 @@ pro_submit_locked(struct chl_device *d)
     full_barrier(d, d->pro_cb);
     d->vk.vkEndCommandBuffer(d->pro_cb);
     d->pro_open = false;
@@ -93,7 +99,7 @@ index 4921712..c7ed7ee 100644
        pro_reap(d, true);
        for (unsigned i = 0; i < 8 && slot == 8; i++)
           if (!d->pro_inflight[i].fence)
-@@ -553,12 +590,19 @@ pro_submit_locked(struct chl_device *d)
+@@ -553,12 +593,19 @@ pro_submit_locked(struct chl_device *d)
        if (slot == 8)
           return VK_ERROR_DEVICE_LOST;
     }
@@ -113,7 +119,7 @@ index 4921712..c7ed7ee 100644
     d->pro_inflight[slot].fence = fence;
     d->pro_inflight[slot].cb = d->pro_cb;
     d->pro_inflight[slot].held = d->pro_held;
-@@ -574,6 +618,7 @@ typedef void (*record_fn)(struct chl_device *d, VkCommandBuffer cb, void *ctx);
+@@ -574,6 +621,7 @@ typedef void (*record_fn)(struct chl_device *d, VkCommandBuffer cb, void *ctx);
  static int
  run_now(struct chl_device *d, record_fn record, void *ctx, char *why, size_t why_size)
  {
@@ -121,7 +127,7 @@ index 4921712..c7ed7ee 100644
     pthread_mutex_lock(&d->queue_lock);
     pthread_mutex_lock(&d->pro_lock);
     VkCommandBuffer cb = pro_begin(d);
-@@ -592,6 +637,8 @@ run_now(struct chl_device *d, record_fn record, void *ctx, char *why, size_t why
+@@ -592,6 +640,8 @@ run_now(struct chl_device *d, record_fn record, void *ctx, char *why, size_t why
        pro_reap(d, true);
     pthread_mutex_unlock(&d->pro_lock);
     pthread_mutex_unlock(&d->queue_lock);
@@ -130,7 +136,38 @@ index 4921712..c7ed7ee 100644
     if (r != VK_SUCCESS) {
        say(why, why_size, "the GPU did not take or finish an immediate copy (VkResult %d)", r);
        return -1;
-@@ -1968,6 +2015,7 @@ chl_cmdbuf_create(struct chl_device *d, char *why, size_t why_size)
+@@ -1454,7 +1504,9 @@ chl_texture_replace(struct chl_texture *t, unsigned level, unsigned slice, const
+       say(why, why_size, "%zu bytes per row for a region whose rows need %zu", row, r.row_bytes);
+       return -1;
+    }
++   uint64_t rt0 = now_ns();
+    r.staging = buffer_new(d, r.image_bytes * r.size[2], why, why_size);
++   uint64_t rt1 = now_ns();
+    if (!r.staging)
+       return -1;
+    unsigned rows = (r.size[1] + t->fmt->bh - 1) / t->fmt->bh;
+@@ -1462,6 +1514,7 @@ chl_texture_replace(struct chl_texture *t, unsigned level, unsigned slice, const
+       for (unsigned y = 0; y < rows; y++)
+          memcpy((uint8_t *)r.staging->map + z * r.image_bytes + y * r.row_bytes, (const uint8_t *)bytes + z * img + y * row,
+                 r.row_bytes);
++   uint64_t rt2 = now_ns();
+    r.to_image = true;
+    /* into the prologue: done before anything committed from now on, without waiting here */
+    pthread_mutex_lock(&d->pro_lock);
+@@ -1473,6 +1526,12 @@ chl_texture_replace(struct chl_texture *t, unsigned level, unsigned slice, const
+       hold(&d->pro_held, &d->n_pro_held, &d->cap_pro_held, &t->o);
+    }
+    pthread_mutex_unlock(&d->pro_lock);
++   uint64_t rt3 = now_ns();
++   __atomic_add_fetch(&g_rep_alloc, rt1 - rt0, __ATOMIC_RELAXED);
++   __atomic_add_fetch(&g_rep_copy, rt2 - rt1, __ATOMIC_RELAXED);
++   __atomic_add_fetch(&g_rep_rec, rt3 - rt2, __ATOMIC_RELAXED);
++   __atomic_add_fetch(&g_rep_bytes, r.image_bytes * r.size[2], __ATOMIC_RELAXED);
++   __atomic_add_fetch(&g_rep_n, 1, __ATOMIC_RELAXED);
+    obj_release(&r.staging->o);
+    if (!cb) {
+       say(why, why_size, "no command buffer for the upload");
+@@ -1968,6 +2027,7 @@ chl_cmdbuf_create(struct chl_device *d, char *why, size_t why_size)
     d->vk.vkBeginCommandBuffer(cb->cb, &bi);
     cb->committed = cb->done = cb->failed = false;
     cb->done_fn = NULL;
@@ -138,7 +175,7 @@ index 4921712..c7ed7ee 100644
     cb->enc = ENC_NONE;
     cb->cp = NULL;
     cb->rp = NULL;
-@@ -1984,6 +2032,13 @@ cb_retire(struct chl_cmdbuf *cb)
+@@ -1984,6 +2044,13 @@ cb_retire(struct chl_cmdbuf *cb)
     for (unsigned i = 0; i < cb->n_held; i++)
        obj_release(cb->held[i]);
     cb->n_held = 0;
@@ -152,7 +189,7 @@ index 4921712..c7ed7ee 100644
     pthread_mutex_lock(&d->free_lock);
     while (cb->slabs) {
        struct chl_slab *s = cb->slabs;
-@@ -2007,10 +2062,33 @@ cb_recycle(struct chl_cmdbuf *cb)
+@@ -2007,10 +2074,43 @@ cb_recycle(struct chl_cmdbuf *cb)
     pthread_mutex_unlock(&d->free_lock);
  }
  
@@ -178,6 +215,16 @@ index 4921712..c7ed7ee 100644
 +   t->nnow = __atomic_load_n(&g_st_nnow, __ATOMIC_RELAXED);
 +}
 +
++void
++chl_replace_stats(uint64_t *alloc, uint64_t *copy, uint64_t *rec, uint64_t *bytes, unsigned long *n)
++{
++   *alloc = __atomic_load_n(&g_rep_alloc, __ATOMIC_RELAXED);
++   *copy = __atomic_load_n(&g_rep_copy, __ATOMIC_RELAXED);
++   *rec = __atomic_load_n(&g_rep_rec, __ATOMIC_RELAXED);
++   *bytes = __atomic_load_n(&g_rep_bytes, __ATOMIC_RELAXED);
++   *n = __atomic_load_n(&g_rep_n, __ATOMIC_RELAXED);
++}
++
  int
  chl_cmdbuf_commit(struct chl_cmdbuf *cb, chl_done_fn done, void *ctx, char *why, size_t why_size)
  {
@@ -186,7 +233,7 @@ index 4921712..c7ed7ee 100644
     if (cb->enc == ENC_RENDER)
        chl_render_end(cb);
     cb->enc = ENC_NONE;
-@@ -2021,15 +2099,42 @@ chl_cmdbuf_commit(struct chl_cmdbuf *cb, chl_done_fn done, void *ctx, char *why,
+@@ -2021,15 +2121,42 @@ chl_cmdbuf_commit(struct chl_cmdbuf *cb, chl_done_fn done, void *ctx, char *why,
     cb->done_fn = done;
     cb->done_ctx = ctx;
     cb->committed = true;
@@ -235,7 +282,7 @@ index 4921712..c7ed7ee 100644
        pthread_mutex_lock(&d->done_lock);
        cb->next_inflight = NULL;
 diff --git a/src/bgmtl.m b/src/bgmtl.m
-index bc83800..a877363 100644
+index bc83800..03a92f5 100644
 --- a/src/bgmtl.m
 +++ b/src/bgmtl.m
 @@ -198,6 +198,18 @@ bg_xr10log(void)
@@ -292,7 +339,7 @@ index bc83800..a877363 100644
     _status = 1;   // MTLCommandBufferStatusEnqueued
     _seq = __atomic_add_fetch(&g_bg_cb_seq, 1, __ATOMIC_RELAXED);
     char why[256] = { 0 };
-@@ -1586,9 +1605,38 @@ bg_return_slot(BGMTLCommandBuffer *cb, BGMTLCommandQueue *queue)
+@@ -1586,9 +1605,66 @@ bg_return_slot(BGMTLCommandBuffer *cb, BGMTLCommandQueue *queue)
     [_noCopy addObject:b];
  }
  
@@ -321,8 +368,36 @@ index bc83800..a877363 100644
 +// Inside the texture binds: getting the texture ready for this command buffer (refreshed from its IOSurface or caller memory)
 +// against the bind itself, and which refresh it was: a cache clean for a surface the processor wrote, the XR10 two-plane
 +// decode, the copy of a surface that could not be imported, the no-copy caller memory or a linear buffer's texture.
-+static uint64_t g_tex_refresh, g_tex_set, g_tex_flush, g_tex_xr, g_tex_copy, g_tex_nc, g_tex_lin;
-+static unsigned long g_tex_nflush, g_tex_nxr, g_tex_ncopy, g_tex_nnc, g_tex_nlin, g_tex_nlinskip;
++static uint64_t g_tex_refresh, g_tex_set, g_tex_flush, g_tex_xr, g_tex_copy, g_tex_nc, g_tex_lin, g_tex_lincmp;
++static unsigned long g_tex_nflush, g_tex_nxr, g_tex_ncopy, g_tex_nnc, g_tex_nlin, g_tex_nlinskip, g_tex_nlincmp, g_tex_nlinbig;
++// each distinct linear texture shape that gets uploaded (first 16 per process), to name what the uploads are
++static os_unfair_lock g_linshape_lock = OS_UNFAIR_LOCK_INIT;
++static struct { size_t span; unsigned w, h; NSUInteger bpr; } g_linshape[16];
++static int g_linshape_n;
++static void
++bg_lin_shape(size_t span, unsigned w, unsigned h, NSUInteger bpr, BOOL hadcmp, BOOL changed)
++{
++   int log = 0;
++   os_unfair_lock_lock(&g_linshape_lock);
++   int seen = 0;
++   for (int i = 0; i < g_linshape_n; i++)
++      if (g_linshape[i].span == span && g_linshape[i].w == w && g_linshape[i].h == h && g_linshape[i].bpr == bpr) { seen = 1; break; }
++   if (!seen && g_linshape_n < 16) {
++      g_linshape_n++;
++      g_linshape[g_linshape_n - 1].span = span;
++      g_linshape[g_linshape_n - 1].w = w;
++      g_linshape[g_linshape_n - 1].h = h;
++      g_linshape[g_linshape_n - 1].bpr = bpr;
++      log = 1;
++   }
++   os_unfair_lock_unlock(&g_linshape_lock);
++   if (log) {
++      char line[200];
++      snprintf(line, sizeof(line), "linear upload: %ux%u bpr %lu span %zu (%.2f MB) shadow-compare %d changed %d", w, h,
++               (unsigned long)bpr, span, span / 1048576.0, (int)hadcmp, (int)changed);
++      bgmtl_note_line(line);
++   }
++}
 +static inline uint64_t
 +bg_ns(void)
 +{
@@ -331,7 +406,7 @@ index bc83800..a877363 100644
  static void
  bg_perf_note(uint64_t t_first, uint64_t t_begin, uint64_t t_flushed, uint64_t t_done, unsigned ndraw)
  {
-@@ -1611,7 +1659,7 @@ bg_perf_note(uint64_t t_first, uint64_t t_begin, uint64_t t_flushed, uint64_t t_
+@@ -1611,7 +1687,7 @@ bg_perf_note(uint64_t t_first, uint64_t t_begin, uint64_t t_flushed, uint64_t t_
     if (e > enc_max) enc_max = e;
     if (w > wait_max) wait_max = w;
     if (t_done - win_start >= 1000000000ull) {
@@ -340,7 +415,7 @@ index bc83800..a877363 100644
        double sec = (t_done - win_start) / 1e9;
        snprintf(line, sizeof(line), "perf: %.1f cbuf/s, %.1f draws/cbuf; per second: encode %.0f ms, submit %.0f ms, gpu wait %.0f ms, "
                 "between %.0f ms; max encode %.1f ms, max wait %.1f ms", n / sec, n ? (double)draws / n : 0, enc / 1e6 / sec,
-@@ -1629,6 +1677,63 @@ bg_perf_note(uint64_t t_first, uint64_t t_begin, uint64_t t_flushed, uint64_t t_
+@@ -1629,6 +1705,69 @@ bg_perf_note(uint64_t t_first, uint64_t t_begin, uint64_t t_flushed, uint64_t t_
           bgmtl_note_line(line);
           g_texpool_hits = g_texpool_misses = 0;
        }
@@ -379,21 +454,27 @@ index bc83800..a877363 100644
 +         bgmtl_note_line(line);
 +         {
 +            /* where the texture binds' time goes: refreshing a texture against binding it, and which refresh */
-+            static uint64_t l_r, l_s, l_fl, l_x, l_cp, l_nco, l_li;
-+            static unsigned long l_nfl, l_nx, l_ncp, l_nnco, l_nli, l_nlisk;
-+            char l2[360];
++            static uint64_t l_r, l_s, l_fl, l_x, l_cp, l_nco, l_li, l_lc, l_ra, l_rc, l_rr, l_rb;
++            static unsigned long l_nfl, l_nx, l_ncp, l_nnco, l_nli, l_nlisk, l_nlc, l_nbig, l_rn;
++            uint64_t ra, rc, rr, rb;
++            unsigned long rn;
++            chl_replace_stats(&ra, &rc, &rr, &rb, &rn);
++            char l2[512];
 +            snprintf(l2, sizeof(l2),
 +                     "tsplit: per cbuf ms refresh %.2f set %.2f | flush %.2f x%lu xr %.2f x%lu copy %.2f x%lu nc %.2f x%lu lin %.2f x%lu "
-+                     "skip %lu | binds %lu",
++                     "skip %lu chk %lu big %lu (cmp %.2f rep alloc %.2f cpy %.2f rec %.2f, %.2f MB/cbuf) | binds %lu",
 +                     (g_tex_refresh - l_r) * 1e-6 * per, (g_tex_set - l_s) * 1e-6 * per, (g_tex_flush - l_fl) * 1e-6 * per,
 +                     g_tex_nflush - l_nfl, (g_tex_xr - l_x) * 1e-6 * per, g_tex_nxr - l_nx, (g_tex_copy - l_cp) * 1e-6 * per,
 +                     g_tex_ncopy - l_ncp, (g_tex_nc - l_nco) * 1e-6 * per, g_tex_nnc - l_nnco, (g_tex_lin - l_li) * 1e-6 * per,
-+                     g_tex_nlin - l_nli, g_tex_nlinskip - l_nlisk, (unsigned long)n);
++                     g_tex_nlin - l_nli, g_tex_nlinskip - l_nlisk, g_tex_nlincmp - l_nlc, g_tex_nlinbig - l_nbig,
++                     (g_tex_lincmp - l_lc) * 1e-6 * per, (ra - l_ra) * 1e-6 * per, (rc - l_rc) * 1e-6 * per,
++                     (rr - l_rr) * 1e-6 * per, (rb - l_rb) * per / 1048576.0, (unsigned long)n);
 +            bgmtl_note_line(l2);
 +            l_r = g_tex_refresh; l_s = g_tex_set; l_fl = g_tex_flush; l_x = g_tex_xr; l_cp = g_tex_copy; l_nco = g_tex_nc;
-+            l_li = g_tex_lin;
++            l_li = g_tex_lin; l_lc = g_tex_lincmp; l_ra = ra; l_rc = rc; l_rr = rr; l_rb = rb; l_rn = rn;
 +            l_nfl = g_tex_nflush; l_nx = g_tex_nxr; l_ncp = g_tex_ncopy; l_nnco = g_tex_nnc; l_nli = g_tex_nlin;
-+            l_nlisk = g_tex_nlinskip;
++            l_nlisk = g_tex_nlinskip; l_nlc = g_tex_nlincmp; l_nbig = g_tex_nlinbig;
++            (void)l_rn;
 +         }
 +         l_ce = ce; l_cp = cp; l_cq = cq; l_cn = cn; l_copen = copen; l_qcpu = qcpu;
 +         l_pass = g_enc_pass; l_tex = g_enc_tex; l_draw = g_enc_draw; l_pipe = g_enc_pipe; l_buf = g_enc_buf; l_wb = g_wb;
@@ -404,7 +485,7 @@ index bc83800..a877363 100644
        burst_ns = burst_frames = bin[0] = bin[1] = bin[2] = bin[3] = 0;
        win_start = t_done; n = draws = enc = sub = wait = gap = enc_max = wait_max = 0;
     }
-@@ -1657,6 +1762,7 @@ bg_cmdbuf_done(void *ctx, int status, const char *why)
+@@ -1657,6 +1796,7 @@ bg_cmdbuf_done(void *ctx, int status, const char *why)
     __atomic_add_fetch(&g_bg_commit_seq, 1, __ATOMIC_RELAXED);
     bgmtl_note_committed();
     uint64_t t_begin = clock_gettime_nsec_np(CLOCK_MONOTONIC);
@@ -412,7 +493,7 @@ index bc83800..a877363 100644
     dispatch_group_enter(_done);
     dispatch_group_enter(_sched);
     __atomic_store_n(&_schedDone, 0, __ATOMIC_RELEASE);
-@@ -1696,6 +1802,7 @@ bg_cmdbuf_done(void *ctx, int status, const char *why)
+@@ -1696,6 +1836,7 @@ bg_cmdbuf_done(void *ctx, int status, const char *why)
           return;   // bg_cmdbuf_done ran with the failure
        ctx->t_flushed = clock_gettime_nsec_np(CLOCK_MONOTONIC);
        if (!defer_scheduled) [self bgDeliverScheduled];
@@ -420,7 +501,7 @@ index bc83800..a877363 100644
        return;
     }
     [self bgCompleteFrom:t_begin];
-@@ -1744,6 +1851,34 @@ bg_idle_trim_schedule(void)
+@@ -1744,6 +1885,34 @@ bg_idle_trim_schedule(void)
     if (__atomic_exchange_n(&_schedLeft, 1, __ATOMIC_ACQ_REL) == 0) dispatch_group_leave(_sched);
  }
  
@@ -455,7 +536,7 @@ index bc83800..a877363 100644
  // What follows a completed (or failed) command buffer; run on chl's completion thread, or inline when tracing.
  - (void)bgCompleteFrom:(uint64_t)t_begin
  {
-@@ -1751,7 +1886,9 @@ bg_idle_trim_schedule(void)
+@@ -1751,7 +1920,9 @@ bg_idle_trim_schedule(void)
     [self bgDeliverScheduled];    // left here by the compositor's deferral (see commit)
     // buffer-backed textures: the GPU's result goes back into their buffers before any completed handler reads them
     for (BGMTLTexture *t in _linWritten) {
@@ -465,7 +546,7 @@ index bc83800..a877363 100644
        [t bgLinearPending:-1];
     }
     [_linWritten removeAllObjects];
-@@ -1782,27 +1919,13 @@ bg_idle_trim_schedule(void)
+@@ -1782,27 +1953,13 @@ bg_idle_trim_schedule(void)
              BG_LOG("own canvas drawn: IOSurface %u (%u textures in the buffer)\n",
                     [(BGMTLTexture *)t iosurface] ? (unsigned)IOSurfaceGetID((IOSurfaceRef)[(BGMTLTexture *)t iosurface]) : 0u,
                     (unsigned)[_written count]);
@@ -496,7 +577,7 @@ index bc83800..a877363 100644
     [_written removeAllObjects];
     for (void (^h)(id) in _completed) h(self);
     [_completed removeAllObjects];
-@@ -1841,14 +1964,23 @@ static void
+@@ -1841,14 +1998,23 @@ static void
  bg_bind_buffer(BGMTLCommandBuffer *cb, unsigned stage, NSUInteger index, id buffer, NSUInteger offset)
  {
     if (index >= BG_MAX_BINDINGS || !cb->_ccb) return;
@@ -521,7 +602,7 @@ index bc83800..a877363 100644
  }
  static void
  bg_bind_sampler(BGMTLCommandBuffer *cb, unsigned stage, NSUInteger index, id sampler)
-@@ -2157,6 +2289,7 @@ bg_bind_sampler(BGMTLCommandBuffer *cb, unsigned stage, NSUInteger index, id sam
+@@ -2157,6 +2323,7 @@ bg_bind_sampler(BGMTLCommandBuffer *cb, unsigned stage, NSUInteger index, id sam
     if (_surface) CFRelease(_surface);
     [_parent release];
     [_linSrc release];
@@ -529,7 +610,7 @@ index bc83800..a877363 100644
     if (_ncDealloc) { _ncDealloc((void *)_ncBytes, _ncLength); Block_release(_ncDealloc); }
     free(_ncShadow);
     [super dealloc];
-@@ -2188,10 +2321,16 @@ bg_bind_sampler(BGMTLCommandBuffer *cb, unsigned stage, NSUInteger index, id sam
+@@ -2188,10 +2355,16 @@ bg_bind_sampler(BGMTLCommandBuffer *cb, unsigned stage, NSUInteger index, id sam
        if (changed) seeds[key] = @(seed);
        if ([seeds count] > 4096) [seeds removeAllObjects];
        os_unfair_lock_unlock(&lk);
@@ -547,7 +628,7 @@ index bc83800..a877363 100644
        _xrUses++;
        if ((!_surfFresh || seed != _surfSeed) && IOSurfaceLock(sf, kIOSurfaceLockReadOnly, NULL) == 0) {
           // plane 0: one little-endian word per texel, B bits 0-9, G 10-19, R 20-29 in XR10 (384 = 0.0, 894 = 1.0, the extended
-@@ -2232,13 +2371,18 @@ bg_bind_sampler(BGMTLCommandBuffer *cb, unsigned stage, NSUInteger index, id sam
+@@ -2232,13 +2405,18 @@ bg_bind_sampler(BGMTLCommandBuffer *cb, unsigned stage, NSUInteger index, id sam
              _surfFresh = YES;
           }
        }
@@ -566,7 +647,7 @@ index bc83800..a877363 100644
           IOSurfaceUnlock(sf, kIOSurfaceLockReadOnly, NULL);
           _surfSeed = seed;
           _surfFresh = YES;
-@@ -2254,18 +2398,41 @@ bg_bind_sampler(BGMTLCommandBuffer *cb, unsigned stage, NSUInteger index, id sam
+@@ -2254,18 +2432,46 @@ bg_bind_sampler(BGMTLCommandBuffer *cb, unsigned stage, NSUInteger index, id sam
        }
        if (changed) {
           const unsigned o[3] = { 0, 0, 0 }, sz[3] = { _desc.width, _desc.height, 1 };
@@ -588,10 +669,11 @@ index bc83800..a877363 100644
 +      const uint8_t *src = (const uint8_t *)[(BGMTLBuffer *)_linSrc contents] + _linOff;
 +      size_t span = (size_t)_linBpr * _desc.height;   // every byte of the buffer the rows this texture shows are read from
 +      uint64_t t0 = bg_ns();
-+      BOOL changed = YES;
++      BOOL changed = YES, hadcmp = NO;
 +      /* Only small buffers are compared: an icon is 128 KB, a full-screen buffer is megabytes, where reading it to find it
 +       * unchanged would cost as much as the upload it saves. */
 +      if (!bg_lin_noshadow() && span && span <= (1u << 20)) {
++         hadcmp = YES;
 +         if (_linShadow && _linShadowLen != span) { free(_linShadow); _linShadow = NULL; _linShadowLen = 0; }
 +         if (!_linShadow) { _linShadow = malloc(span); _linShadowLen = _linShadow ? span : 0; }
 +         if (_linShadow && _linShadowLen == span) {
@@ -599,11 +681,15 @@ index bc83800..a877363 100644
 +            if (changed)
 +               memcpy(_linShadow, src, span);
 +         }
++         g_tex_nlincmp++;
++         g_tex_lincmp += bg_ns() - t0;
 +      }
 +      if (changed) {
 +         if (chl_texture_replace(_tex, 0, 0, o, sz, src, _linBpr, 0, why, sizeof(why)) != 0)
 +            BG_LOG("linear texture refresh: %s\n", why);
 +         g_tex_nlin++;
++         if (span > (1u << 20)) g_tex_nlinbig++;
++         bg_lin_shape(span, _desc.width, _desc.height, _linBpr, hadcmp, changed);
 +      } else {
 +         g_tex_nlinskip++;
 +      }
@@ -611,7 +697,7 @@ index bc83800..a877363 100644
     }
     return _tex;
  }
-@@ -2377,8 +2544,13 @@ bg_bind_sampler(BGMTLCommandBuffer *cb, unsigned stage, NSUInteger index, id sam
+@@ -2377,8 +2583,13 @@ bg_bind_sampler(BGMTLCommandBuffer *cb, unsigned stage, NSUInteger index, id sam
     if (!_linSrc || !_tex) return;
     char why[256] = { 0 };
     const unsigned o[3] = { 0, 0, 0 }, sz[3] = { _desc.width, _desc.height, 1 };
@@ -626,7 +712,7 @@ index bc83800..a877363 100644
  }
  - (id)device { return _owner; }
  - (NSUInteger)width { return _desc.width; }
-@@ -2509,7 +2681,9 @@ bg_bind_sampler(BGMTLCommandBuffer *cb, unsigned stage, NSUInteger index, id sam
+@@ -2509,7 +2720,9 @@ bg_bind_sampler(BGMTLCommandBuffer *cb, unsigned stage, NSUInteger index, id sam
  static void
  bg_attachment(BGMTLCommandBuffer *cb, MTLRenderPassAttachmentDescriptor *a, struct chl_attachment *out)
  {
@@ -636,7 +722,7 @@ index bc83800..a877363 100644
     out->level = (unsigned)[a level];
     out->slice = (unsigned)([a slice] + [a depthPlane]);
     out->load_action = (unsigned)[a loadAction];
-@@ -2550,7 +2724,9 @@ bg_attachment(BGMTLCommandBuffer *cb, MTLRenderPassAttachmentDescriptor *a, stru
+@@ -2550,7 +2763,9 @@ bg_attachment(BGMTLCommandBuffer *cb, MTLRenderPassAttachmentDescriptor *a, stru
     }
     if ([d respondsToSelector:@selector(renderTargetWidth)]) { rp.width = (unsigned)[d renderTargetWidth]; rp.height = (unsigned)[d renderTargetHeight]; }
     char why[512] = { 0 };
@@ -646,7 +732,7 @@ index bc83800..a877363 100644
     if (!_open) [cb bgSkip:"render pass" why:why];
     return self;
  }
-@@ -2558,7 +2734,11 @@ bg_attachment(BGMTLCommandBuffer *cb, MTLRenderPassAttachmentDescriptor *a, stru
+@@ -2558,7 +2773,11 @@ bg_attachment(BGMTLCommandBuffer *cb, MTLRenderPassAttachmentDescriptor *a, stru
  - (void)setRenderPipelineState:(id)s
  {
     _pipeline = s;
@@ -659,7 +745,7 @@ index bc83800..a877363 100644
     BG_TRACE("setPipeline %s\n", s ? ((BGMTLRenderPipeline *)s)->_names : "-");
  }
  - (void)setVertexBuffer:(id)b offset:(NSUInteger)o atIndex:(NSUInteger)i { if (i < BG_MAX_BINDINGS) _vbuf[i] = b; bg_bind_buffer(_cb, CHL_STAGE_VERTEX, i, b, o); }
-@@ -2572,11 +2752,21 @@ bg_attachment(BGMTLCommandBuffer *cb, MTLRenderPassAttachmentDescriptor *a, stru
+@@ -2572,11 +2791,21 @@ bg_attachment(BGMTLCommandBuffer *cb, MTLRenderPassAttachmentDescriptor *a, stru
  { for (NSUInteger k = 0; k < r.length; k++) [self setFragmentBuffer:b[k] offset:o[k] atIndex:r.location + k]; }
  - (void)setVertexBytes:(const void *)bytes length:(NSUInteger)l atIndex:(NSUInteger)i
  {
@@ -683,7 +769,7 @@ index bc83800..a877363 100644
  }
  - (void)setVertexTexture:(id)t atIndex:(NSUInteger)i { bg_bind_texture(_cb, CHL_STAGE_VERTEX, i, t); }
  - (void)setFragmentTexture:(id)t atIndex:(NSUInteger)i
-@@ -2626,6 +2816,7 @@ bg_attachment(BGMTLCommandBuffer *cb, MTLRenderPassAttachmentDescriptor *a, stru
+@@ -2626,6 +2855,7 @@ bg_attachment(BGMTLCommandBuffer *cb, MTLRenderPassAttachmentDescriptor *a, stru
     if (!_pipeline) { BG_LOG("draw with no pipeline\n"); return; }
     char why[512] = { 0 };
     int rc;
@@ -691,7 +777,7 @@ index bc83800..a877363 100644
     if (ib) {
        [_cb bgUses:ib];
        rc = chl_draw_indexed(_cb->_ccb, (unsigned)prim, (unsigned)count, (unsigned)it, [(BGMTLBuffer *)ib chlBuffer], io, (unsigned)inst,
-@@ -2633,6 +2824,7 @@ bg_attachment(BGMTLCommandBuffer *cb, MTLRenderPassAttachmentDescriptor *a, stru
+@@ -2633,6 +2863,7 @@ bg_attachment(BGMTLCommandBuffer *cb, MTLRenderPassAttachmentDescriptor *a, stru
     } else {
        rc = chl_draw(_cb->_ccb, (unsigned)prim, (unsigned)start, (unsigned)count, (unsigned)inst, (unsigned)bi, why, sizeof(why));
     }

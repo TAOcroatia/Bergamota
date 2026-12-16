@@ -3,7 +3,7 @@ new file mode 100644
 index 0000000..4502aa0
 --- /dev/null
 +++ b/patches/mesa-26.2/ios-desc-log.patch
-@@ -0,0 +1,395 @@
+@@ -0,0 +1,398 @@
 +diff --git a/src/freedreno/fdl/fd6_view.cc b/src/freedreno/fdl/fd6_view.cc
 +--- a/src/freedreno/fdl/fd6_view.cc
 ++++ b/src/freedreno/fdl/fd6_view.cc
@@ -238,7 +238,7 @@ index 0000000..4502aa0
 +diff --git a/src/freedreno/vulkan/tu_knl_drm_msm.cc b/src/freedreno/vulkan/tu_knl_drm_msm.cc
 +--- a/src/freedreno/vulkan/tu_knl_drm_msm.cc
 ++++ b/src/freedreno/vulkan/tu_knl_drm_msm.cc
-+@@ -28,6 +28,150 @@
++@@ -28,6 +28,153 @@
 + #include "tu_queue.h"
 + #include "tu_rmv.h"
 + 
@@ -321,6 +321,9 @@ index 0000000..4502aa0
 ++static void
 ++ios_ib_scan_submit(struct tu_msm_queue_submit *submit)
 ++{
+++   if (!ios_ib_on())
+++      return;
+++
 ++   unsigned n_cmd =
 ++      util_dynarray_num_elements(&submit->commands, struct drm_msm_gem_submit_cmd);
 ++
@@ -389,7 +392,7 @@ index 0000000..4502aa0
 + static int
 + tu_drm_get_param(int fd, uint32_t param, uint64_t *value)
 + {
-+@@ -1525,6 +1669,9 @@
++@@ -1525,6 +1672,9 @@
 +          }
 +       }
 + 

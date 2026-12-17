@@ -35,7 +35,7 @@ index 185e67f..de0f1df 100644
  
  enum chl_stage { CHL_STAGE_VERTEX = 0, CHL_STAGE_FRAGMENT = 1, CHL_STAGE_COMPUTE = 0 };
 diff --git a/air/chl_vk.c b/air/chl_vk.c
-index 4921712..139652d 100644
+index 4921712..8e6ed78 100644
 --- a/air/chl_vk.c
 +++ b/air/chl_vk.c
 @@ -6,6 +6,7 @@
@@ -533,7 +533,7 @@ index 4921712..139652d 100644
 +         }
 +         if (changed) {
 +            ii[nw] = cand;
-+            w[nw] = (VkWriteDescriptorSet){ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, VK_NULL_HANDLE, i, 0, 1, t, NULL, NULL, &ii[nw] };
++            w[nw] = (VkWriteDescriptorSet){ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, VK_NULL_HANDLE, i, 0, 1, t, &ii[nw], NULL, NULL };
 +            cb->pushed[bpi][i].i = cand;
 +            nw++;
 +         }
@@ -559,7 +559,7 @@ index 4921712..139652d 100644
  }
  
 diff --git a/src/bgmtl.m b/src/bgmtl.m
-index bc83800..d029c8d 100644
+index bc83800..65eb37c 100644
 --- a/src/bgmtl.m
 +++ b/src/bgmtl.m
 @@ -198,6 +198,18 @@ bg_xr10log(void)
@@ -581,7 +581,45 @@ index bc83800..d029c8d 100644
  void bgmtl_note_line(const char *line);
  // one bgmtl.xr10log line into bgmtl.log (bg_log only reaches stderr and the trace file, which daemons do not have)
  static void __attribute__((format(printf, 1, 2)))
-@@ -516,6 +528,9 @@ bg_install_fallback(Class c)
+@@ -246,6 +258,9 @@ static void bg_count_purge(NSUInteger state) { __atomic_add_fetch(&g_bg_purge[st
+ static struct { struct chl_device *dev; struct chl_texture *tex; struct chl_texture_desc desc; long bytes; uint64_t t; } g_texpool[BG_TEXPOOL_SLOTS];
+ static long g_texpool_bytes;
+ static unsigned long g_texpool_hits, g_texpool_misses;
++static uint64_t g_texpool_drop_ns, g_texpool_take_ns;
++static unsigned long g_texpool_drop_n, g_texpool_take_n;
++static inline uint64_t bg_ns(void);
+ static os_unfair_lock g_texpool_lock = OS_UNFAIR_LOCK_INIT;
+ 
+ static long
+@@ -259,7 +274,10 @@ bg_texpool_cap(void)
+ static void
+ bg_texpool_drop(unsigned k)
+ {
++   uint64_t t0 = bg_ns();
+    chl_texture_release(g_texpool[k].tex);
++   __atomic_add_fetch(&g_texpool_drop_ns, bg_ns() - t0, __ATOMIC_RELAXED);
++   __atomic_add_fetch(&g_texpool_drop_n, 1, __ATOMIC_RELAXED);
+    g_texpool_bytes -= g_texpool[k].bytes;
+    memset(&g_texpool[k], 0, sizeof(g_texpool[k]));
+ }
+@@ -275,6 +293,7 @@ static struct chl_texture *
+ bg_texpool_take(struct chl_device *dev, const struct chl_texture_desc *desc)
+ {
+    if (!bg_texpool_cap()) return NULL;
++   uint64_t t0 = bg_ns();
+    struct chl_texture *t = NULL;
+    os_unfair_lock_lock(&g_texpool_lock);
+    bg_texpool_expire(clock_gettime_nsec_np(CLOCK_MONOTONIC));
+@@ -286,6 +305,8 @@ bg_texpool_take(struct chl_device *dev, const struct chl_texture_desc *desc)
+       }
+    if (t) g_texpool_hits++; else g_texpool_misses++;
+    os_unfair_lock_unlock(&g_texpool_lock);
++   __atomic_add_fetch(&g_texpool_take_ns, bg_ns() - t0, __ATOMIC_RELAXED);
++   __atomic_add_fetch(&g_texpool_take_n, 1, __ATOMIC_RELAXED);
+    return t;
+ }
+ 
+@@ -516,6 +537,9 @@ bg_install_fallback(Class c)
     int _schedLeft;                                         // _sched was left (once)
     os_unfair_lock _schedLock;                              // guards _scheduled additions against delivery
     int _slotReturned;                                      // the base queue's in-flight slot given back (bg_return_slot)
@@ -591,7 +629,7 @@ index bc83800..d029c8d 100644
     NSMutableSet *_linWritten;                              // buffer-backed textures this command buffer writes
     NSMutableSet *_written;                                 // textures rendered or resolved into (IOSurface sync, XR10 write-back)
     NSMutableSet *_noCopy;                                  // no-copy buffers it binds (refreshed at commit)
-@@ -530,6 +545,7 @@ bg_install_fallback(Class c)
+@@ -530,6 +554,7 @@ bg_install_fallback(Class c)
  - (void)bgFailWith:(NSString *)why code:(NSInteger)code;
  - (void)bgCompleteFrom:(uint64_t)t_begin;
  - (void)bgDeliverScheduled;
@@ -599,7 +637,7 @@ index bc83800..d029c8d 100644
  @end
  
  @interface BGMTLComputeEncoder : _MTLCommandEncoder {
-@@ -566,6 +582,9 @@ bg_install_fallback(Class c)
+@@ -566,6 +591,9 @@ bg_install_fallback(Class c)
     NSUInteger _linOff, _linBpr;
     unsigned long _linSeq; // the command buffer (g_bg_cb_seq) it was last filled from its buffer for: once per command buffer
     int _linPending;       // command buffers in flight that write it: no fill from the buffer until they wrote back
@@ -609,7 +647,7 @@ index bc83800..d029c8d 100644
     const void *_ncBytes; // newTextureWithBytesNoCopy: the caller's memory, refreshed from at each use like _linSrc
     unsigned long _ncSeq;  // the command buffer (g_bg_cb_seq) it was last filled from _ncBytes for: once per command buffer
     uint8_t *_ncShadow;    // the bytes last uploaded from _ncBytes: unchanged bytes need no upload
-@@ -1507,6 +1526,7 @@ bg_return_slot(BGMTLCommandBuffer *cb, BGMTLCommandQueue *queue)
+@@ -1507,6 +1535,7 @@ bg_return_slot(BGMTLCommandBuffer *cb, BGMTLCommandQueue *queue)
     _done = dispatch_group_create();
     _sched = dispatch_group_create();
     _schedLock = OS_UNFAIR_LOCK_INIT;
@@ -617,7 +655,7 @@ index bc83800..d029c8d 100644
     _status = 1;   // MTLCommandBufferStatusEnqueued
     _seq = __atomic_add_fetch(&g_bg_cb_seq, 1, __ATOMIC_RELAXED);
     char why[256] = { 0 };
-@@ -1586,9 +1606,72 @@ bg_return_slot(BGMTLCommandBuffer *cb, BGMTLCommandQueue *queue)
+@@ -1586,9 +1615,72 @@ bg_return_slot(BGMTLCommandBuffer *cb, BGMTLCommandQueue *queue)
     [_noCopy addObject:b];
  }
  
@@ -690,7 +728,7 @@ index bc83800..d029c8d 100644
  static void
  bg_perf_note(uint64_t t_first, uint64_t t_begin, uint64_t t_flushed, uint64_t t_done, unsigned ndraw)
  {
-@@ -1611,7 +1694,7 @@ bg_perf_note(uint64_t t_first, uint64_t t_begin, uint64_t t_flushed, uint64_t t_
+@@ -1611,7 +1703,7 @@ bg_perf_note(uint64_t t_first, uint64_t t_begin, uint64_t t_flushed, uint64_t t_
     if (e > enc_max) enc_max = e;
     if (w > wait_max) wait_max = w;
     if (t_done - win_start >= 1000000000ull) {
@@ -699,10 +737,25 @@ index bc83800..d029c8d 100644
        double sec = (t_done - win_start) / 1e9;
        snprintf(line, sizeof(line), "perf: %.1f cbuf/s, %.1f draws/cbuf; per second: encode %.0f ms, submit %.0f ms, gpu wait %.0f ms, "
                 "between %.0f ms; max encode %.1f ms, max wait %.1f ms", n / sec, n ? (double)draws / n : 0, enc / 1e6 / sec,
-@@ -1629,6 +1712,79 @@ bg_perf_note(uint64_t t_first, uint64_t t_begin, uint64_t t_flushed, uint64_t t_
+@@ -1624,10 +1716,91 @@ bg_perf_note(uint64_t t_first, uint64_t t_begin, uint64_t t_flushed, uint64_t t_
+          bgmtl_note_line(line);
+       }
+       if (bg_texpool_cap()) {
+-         snprintf(line, sizeof(line), "texpool: %lu hits, %lu misses, %.1f MB held", g_texpool_hits, g_texpool_misses,
+-                  g_texpool_bytes / 1048576.0);
++         snprintf(line, sizeof(line), "texpool: %lu hits, %lu misses, %.1f MB held; take %.1f ms x%lu, drop %.1f ms x%lu",
++                  g_texpool_hits, g_texpool_misses, g_texpool_bytes / 1048576.0,
++                  __atomic_load_n(&g_texpool_take_ns, __ATOMIC_RELAXED) * 1e-6,
++                  __atomic_load_n(&g_texpool_take_n, __ATOMIC_RELAXED),
++                  __atomic_load_n(&g_texpool_drop_ns, __ATOMIC_RELAXED) * 1e-6,
++                  __atomic_load_n(&g_texpool_drop_n, __ATOMIC_RELAXED));
           bgmtl_note_line(line);
           g_texpool_hits = g_texpool_misses = 0;
-       }
++         __atomic_store_n(&g_texpool_take_ns, 0, __ATOMIC_RELAXED);
++         __atomic_store_n(&g_texpool_take_n, 0, __ATOMIC_RELAXED);
++         __atomic_store_n(&g_texpool_drop_ns, 0, __ATOMIC_RELAXED);
++         __atomic_store_n(&g_texpool_drop_n, 0, __ATOMIC_RELAXED);
++      }
 +      {
 +         /* where the encode and the commit go: per-command-buffer milliseconds (the perf line's encode/submit) */
 +         static uint64_t l_ce, l_cp, l_cq, l_pass, l_tex, l_draw, l_pipe, l_buf, l_dr, l_wb, l_imp, l_qcpu;
@@ -775,11 +828,10 @@ index bc83800..d029c8d 100644
 +         l_reap = it.reap; l_fence = it.fence; l_proq = it.proq; l_now = it.now; l_nnow = it.nnow;
 +         l_cw = it.cwait; l_cr = it.cretire;
 +         l_dr = dm; l_dn = dn; l_db = db;
-+      }
+       }
        burst_ns = burst_frames = bin[0] = bin[1] = bin[2] = bin[3] = 0;
        win_start = t_done; n = draws = enc = sub = wait = gap = enc_max = wait_max = 0;
-    }
-@@ -1657,6 +1813,7 @@ bg_cmdbuf_done(void *ctx, int status, const char *why)
+@@ -1657,6 +1830,7 @@ bg_cmdbuf_done(void *ctx, int status, const char *why)
     __atomic_add_fetch(&g_bg_commit_seq, 1, __ATOMIC_RELAXED);
     bgmtl_note_committed();
     uint64_t t_begin = clock_gettime_nsec_np(CLOCK_MONOTONIC);
@@ -787,7 +839,7 @@ index bc83800..d029c8d 100644
     dispatch_group_enter(_done);
     dispatch_group_enter(_sched);
     __atomic_store_n(&_schedDone, 0, __ATOMIC_RELEASE);
-@@ -1696,6 +1853,7 @@ bg_cmdbuf_done(void *ctx, int status, const char *why)
+@@ -1696,6 +1870,7 @@ bg_cmdbuf_done(void *ctx, int status, const char *why)
           return;   // bg_cmdbuf_done ran with the failure
        ctx->t_flushed = clock_gettime_nsec_np(CLOCK_MONOTONIC);
        if (!defer_scheduled) [self bgDeliverScheduled];
@@ -795,7 +847,7 @@ index bc83800..d029c8d 100644
        return;
     }
     [self bgCompleteFrom:t_begin];
-@@ -1744,6 +1902,34 @@ bg_idle_trim_schedule(void)
+@@ -1744,6 +1919,34 @@ bg_idle_trim_schedule(void)
     if (__atomic_exchange_n(&_schedLeft, 1, __ATOMIC_ACQ_REL) == 0) dispatch_group_leave(_sched);
  }
  
@@ -830,7 +882,7 @@ index bc83800..d029c8d 100644
  // What follows a completed (or failed) command buffer; run on chl's completion thread, or inline when tracing.
  - (void)bgCompleteFrom:(uint64_t)t_begin
  {
-@@ -1751,7 +1937,9 @@ bg_idle_trim_schedule(void)
+@@ -1751,7 +1954,9 @@ bg_idle_trim_schedule(void)
     [self bgDeliverScheduled];    // left here by the compositor's deferral (see commit)
     // buffer-backed textures: the GPU's result goes back into their buffers before any completed handler reads them
     for (BGMTLTexture *t in _linWritten) {
@@ -840,7 +892,7 @@ index bc83800..d029c8d 100644
        [t bgLinearPending:-1];
     }
     [_linWritten removeAllObjects];
-@@ -1782,27 +1970,13 @@ bg_idle_trim_schedule(void)
+@@ -1782,27 +1987,13 @@ bg_idle_trim_schedule(void)
              BG_LOG("own canvas drawn: IOSurface %u (%u textures in the buffer)\n",
                     [(BGMTLTexture *)t iosurface] ? (unsigned)IOSurfaceGetID((IOSurfaceRef)[(BGMTLTexture *)t iosurface]) : 0u,
                     (unsigned)[_written count]);
@@ -871,7 +923,7 @@ index bc83800..d029c8d 100644
     [_written removeAllObjects];
     for (void (^h)(id) in _completed) h(self);
     [_completed removeAllObjects];
-@@ -1811,7 +1985,7 @@ bg_idle_trim_schedule(void)
+@@ -1811,7 +2002,7 @@ bg_idle_trim_schedule(void)
  
  - (void)waitUntilCompleted { if (_status >= 2) dispatch_group_wait(_done, DISPATCH_TIME_FOREVER); }
  
@@ -880,7 +932,7 @@ index bc83800..d029c8d 100644
  - (id)computeCommandEncoderWithDescriptor:(id)d { (void)d; return [self computeCommandEncoder]; }
  - (id)computeCommandEncoderWithDispatchType:(NSUInteger)t { (void)t; return [self computeCommandEncoder]; }
  // SPI hints CoreAnimation sets on every command buffer: which tasks the work is accounted to, and the protection class of the
-@@ -1822,6 +1996,8 @@ bg_idle_trim_schedule(void)
+@@ -1822,6 +2013,8 @@ bg_idle_trim_schedule(void)
  
  - (id)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d
  {
@@ -889,7 +941,7 @@ index bc83800..d029c8d 100644
     if (bg_trace()) {
        id<MTLTexture> t = d.colorAttachments[0].texture;
        unsigned surf0 = (t && [t respondsToSelector:@selector(iosurface)] && [(BGMTLTexture *)t iosurface])
-@@ -1830,9 +2006,11 @@ bg_idle_trim_schedule(void)
+@@ -1830,9 +2023,11 @@ bg_idle_trim_schedule(void)
               (unsigned long)t.pixelFormat, (unsigned long)d.colorAttachments[0].level, (unsigned long)d.colorAttachments[0].loadAction,
               (unsigned long)d.colorAttachments[0].storeAction, surf0);
     }
@@ -903,7 +955,7 @@ index bc83800..d029c8d 100644
  - (id)blitCommandEncoderWithDescriptor:(id)d { (void)d; return [self blitCommandEncoder]; }
  @end
  
-@@ -1841,20 +2019,31 @@ static void
+@@ -1841,20 +2036,31 @@ static void
  bg_bind_buffer(BGMTLCommandBuffer *cb, unsigned stage, NSUInteger index, id buffer, NSUInteger offset)
  {
     if (index >= BG_MAX_BINDINGS || !cb->_ccb) return;
@@ -936,7 +988,7 @@ index bc83800..d029c8d 100644
  }
  
  @implementation BGMTLComputeEncoder
-@@ -2157,6 +2346,7 @@ bg_bind_sampler(BGMTLCommandBuffer *cb, unsigned stage, NSUInteger index, id sam
+@@ -2157,6 +2363,7 @@ bg_bind_sampler(BGMTLCommandBuffer *cb, unsigned stage, NSUInteger index, id sam
     if (_surface) CFRelease(_surface);
     [_parent release];
     [_linSrc release];
@@ -944,7 +996,7 @@ index bc83800..d029c8d 100644
     if (_ncDealloc) { _ncDealloc((void *)_ncBytes, _ncLength); Block_release(_ncDealloc); }
     free(_ncShadow);
     [super dealloc];
-@@ -2188,10 +2378,16 @@ bg_bind_sampler(BGMTLCommandBuffer *cb, unsigned stage, NSUInteger index, id sam
+@@ -2188,10 +2395,16 @@ bg_bind_sampler(BGMTLCommandBuffer *cb, unsigned stage, NSUInteger index, id sam
        if (changed) seeds[key] = @(seed);
        if ([seeds count] > 4096) [seeds removeAllObjects];
        os_unfair_lock_unlock(&lk);
@@ -962,7 +1014,7 @@ index bc83800..d029c8d 100644
        _xrUses++;
        if ((!_surfFresh || seed != _surfSeed) && IOSurfaceLock(sf, kIOSurfaceLockReadOnly, NULL) == 0) {
           // plane 0: one little-endian word per texel, B bits 0-9, G 10-19, R 20-29 in XR10 (384 = 0.0, 894 = 1.0, the extended
-@@ -2232,13 +2428,18 @@ bg_bind_sampler(BGMTLCommandBuffer *cb, unsigned stage, NSUInteger index, id sam
+@@ -2232,13 +2445,18 @@ bg_bind_sampler(BGMTLCommandBuffer *cb, unsigned stage, NSUInteger index, id sam
              _surfFresh = YES;
           }
        }
@@ -981,7 +1033,7 @@ index bc83800..d029c8d 100644
           IOSurfaceUnlock(sf, kIOSurfaceLockReadOnly, NULL);
           _surfSeed = seed;
           _surfFresh = YES;
-@@ -2254,18 +2455,79 @@ bg_bind_sampler(BGMTLCommandBuffer *cb, unsigned stage, NSUInteger index, id sam
+@@ -2254,18 +2472,79 @@ bg_bind_sampler(BGMTLCommandBuffer *cb, unsigned stage, NSUInteger index, id sam
        }
        if (changed) {
           const unsigned o[3] = { 0, 0, 0 }, sz[3] = { _desc.width, _desc.height, 1 };
@@ -1064,7 +1116,7 @@ index bc83800..d029c8d 100644
     }
     return _tex;
  }
-@@ -2377,8 +2639,13 @@ bg_bind_sampler(BGMTLCommandBuffer *cb, unsigned stage, NSUInteger index, id sam
+@@ -2377,8 +2656,13 @@ bg_bind_sampler(BGMTLCommandBuffer *cb, unsigned stage, NSUInteger index, id sam
     if (!_linSrc || !_tex) return;
     char why[256] = { 0 };
     const unsigned o[3] = { 0, 0, 0 }, sz[3] = { _desc.width, _desc.height, 1 };
@@ -1079,7 +1131,7 @@ index bc83800..d029c8d 100644
  }
  - (id)device { return _owner; }
  - (NSUInteger)width { return _desc.width; }
-@@ -2509,7 +2776,9 @@ bg_bind_sampler(BGMTLCommandBuffer *cb, unsigned stage, NSUInteger index, id sam
+@@ -2509,7 +2793,9 @@ bg_bind_sampler(BGMTLCommandBuffer *cb, unsigned stage, NSUInteger index, id sam
  static void
  bg_attachment(BGMTLCommandBuffer *cb, MTLRenderPassAttachmentDescriptor *a, struct chl_attachment *out)
  {
@@ -1089,7 +1141,7 @@ index bc83800..d029c8d 100644
     out->level = (unsigned)[a level];
     out->slice = (unsigned)([a slice] + [a depthPlane]);
     out->load_action = (unsigned)[a loadAction];
-@@ -2550,7 +2819,9 @@ bg_attachment(BGMTLCommandBuffer *cb, MTLRenderPassAttachmentDescriptor *a, stru
+@@ -2550,7 +2836,9 @@ bg_attachment(BGMTLCommandBuffer *cb, MTLRenderPassAttachmentDescriptor *a, stru
     }
     if ([d respondsToSelector:@selector(renderTargetWidth)]) { rp.width = (unsigned)[d renderTargetWidth]; rp.height = (unsigned)[d renderTargetHeight]; }
     char why[512] = { 0 };
@@ -1099,7 +1151,7 @@ index bc83800..d029c8d 100644
     if (!_open) [cb bgSkip:"render pass" why:why];
     return self;
  }
-@@ -2558,7 +2829,11 @@ bg_attachment(BGMTLCommandBuffer *cb, MTLRenderPassAttachmentDescriptor *a, stru
+@@ -2558,7 +2846,11 @@ bg_attachment(BGMTLCommandBuffer *cb, MTLRenderPassAttachmentDescriptor *a, stru
  - (void)setRenderPipelineState:(id)s
  {
     _pipeline = s;
@@ -1112,7 +1164,7 @@ index bc83800..d029c8d 100644
     BG_TRACE("setPipeline %s\n", s ? ((BGMTLRenderPipeline *)s)->_names : "-");
  }
  - (void)setVertexBuffer:(id)b offset:(NSUInteger)o atIndex:(NSUInteger)i { if (i < BG_MAX_BINDINGS) _vbuf[i] = b; bg_bind_buffer(_cb, CHL_STAGE_VERTEX, i, b, o); }
-@@ -2572,11 +2847,21 @@ bg_attachment(BGMTLCommandBuffer *cb, MTLRenderPassAttachmentDescriptor *a, stru
+@@ -2572,11 +2864,21 @@ bg_attachment(BGMTLCommandBuffer *cb, MTLRenderPassAttachmentDescriptor *a, stru
  { for (NSUInteger k = 0; k < r.length; k++) [self setFragmentBuffer:b[k] offset:o[k] atIndex:r.location + k]; }
  - (void)setVertexBytes:(const void *)bytes length:(NSUInteger)l atIndex:(NSUInteger)i
  {
@@ -1136,7 +1188,7 @@ index bc83800..d029c8d 100644
  }
  - (void)setVertexTexture:(id)t atIndex:(NSUInteger)i { bg_bind_texture(_cb, CHL_STAGE_VERTEX, i, t); }
  - (void)setFragmentTexture:(id)t atIndex:(NSUInteger)i
-@@ -2596,23 +2881,58 @@ bg_attachment(BGMTLCommandBuffer *cb, MTLRenderPassAttachmentDescriptor *a, stru
+@@ -2596,23 +2898,58 @@ bg_attachment(BGMTLCommandBuffer *cb, MTLRenderPassAttachmentDescriptor *a, stru
  - (void)setViewport:(MTLViewport)v
  {
     BG_TRACE("setViewport %g %g %g %g z %g..%g\n", v.originX, v.originY, v.width, v.height, v.znear, v.zfar);
@@ -1204,7 +1256,7 @@ index bc83800..d029c8d 100644
  }
  - (void)useResource:(id)r usage:(NSUInteger)u { (void)r; (void)u; }
  - (void)useResource:(id)r usage:(NSUInteger)u stages:(NSUInteger)s { (void)r; (void)u; (void)s; }
-@@ -2626,6 +2946,7 @@ bg_attachment(BGMTLCommandBuffer *cb, MTLRenderPassAttachmentDescriptor *a, stru
+@@ -2626,6 +2963,7 @@ bg_attachment(BGMTLCommandBuffer *cb, MTLRenderPassAttachmentDescriptor *a, stru
     if (!_pipeline) { BG_LOG("draw with no pipeline\n"); return; }
     char why[512] = { 0 };
     int rc;
@@ -1212,7 +1264,7 @@ index bc83800..d029c8d 100644
     if (ib) {
        [_cb bgUses:ib];
        rc = chl_draw_indexed(_cb->_ccb, (unsigned)prim, (unsigned)count, (unsigned)it, [(BGMTLBuffer *)ib chlBuffer], io, (unsigned)inst,
-@@ -2633,6 +2954,7 @@ bg_attachment(BGMTLCommandBuffer *cb, MTLRenderPassAttachmentDescriptor *a, stru
+@@ -2633,6 +2971,7 @@ bg_attachment(BGMTLCommandBuffer *cb, MTLRenderPassAttachmentDescriptor *a, stru
     } else {
        rc = chl_draw(_cb->_ccb, (unsigned)prim, (unsigned)start, (unsigned)count, (unsigned)inst, (unsigned)bi, why, sizeof(why));
     }
@@ -1220,7 +1272,7 @@ index bc83800..d029c8d 100644
     if (rc != 0) [_cb bgSkip:_pipeline->_names why:why];
     else _cb->_draws++;
  }
-@@ -2652,9 +2974,11 @@ bg_attachment(BGMTLCommandBuffer *cb, MTLRenderPassAttachmentDescriptor *a, stru
+@@ -2652,9 +2991,11 @@ bg_attachment(BGMTLCommandBuffer *cb, MTLRenderPassAttachmentDescriptor *a, stru
  { [self bgDraw:p start:0 count:c instances:n indexBuffer:b indexType:t indexOffset:o baseVertex:bv baseInstance:bi]; }
  - (void)endEncoding
  {

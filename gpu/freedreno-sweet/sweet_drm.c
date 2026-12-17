@@ -55,6 +55,7 @@ static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static io_connect_t g_conn;
 static dev_t g_null_rdev;
 static int g_trace;
+static int g_bc_enabled = 1;      /* SWEET_NO_BO_CACHE turns the GEM handle cache off (diagnostic) */
 
 /*
  * Buffer log (Chlorophyll, GPU fault hunting): when /private/var/tmp/drm-bolog exists at connect time, every BO this
@@ -449,6 +450,7 @@ connect_once(void)
 			g_null_rdev = st.st_rdev;
 		}
 		g_trace = getenv("SWEET_DRM_TRACE") != NULL;
+		g_bc_enabled = getenv("SWEET_NO_BO_CACHE") == NULL;
 		bolog_open();
 		if (g_bolog > 0 && !g_leak_running) {
 			g_leak_running = pthread_create(&g_leak_thread, NULL, leak_reporter, NULL) == 0;
@@ -551,6 +553,275 @@ sweet_drm_take_wait_error(char *buf, size_t size)
 	g_wait_err[0] = 0;
 }
 
+static int64_t mono_ns(void);
+
+/* ---- Userspace GEM handle cache ---- */
+/* The kernel's GEM_NEW allocates and zeroes every BO page and maps each page into the GPU address space; GEM_CLOSE unmaps
+ * and frees them. For a 4-6 MB texture (the compositor's changing layer shapes) each is ~10 ms, and it runs on the display
+ * thread for create and on the completion/release thread for destroy. Keep closed GEM_NEW handles open and hand them back
+ * for a request that fits (best fit, bounded by bytes and entries); only handles issued by GEM_NEW (1..GEM_MAX) enter the
+ * cache, so surface/prime BOs still go straight to the kernel. The kernel BO keeps its IOVA and mapping; GET_IOVA is
+ * answered from the cached IOVA so a reuse costs no IOCTL at all. */
+#define BO_CACHE_HANDLES   4097u       /* kernel handles are slot+1 in 1..4096 */
+#define BO_CACHE_MAX_FREE  512u
+#define BO_CACHE_MAX_BYTES (128ull << 20)
+struct bo_live {
+	uint32_t flags;
+	uint32_t last_fence;           /* last submitted fence that used this BO (0 = never submitted) */
+	uint8_t in_use;
+	uint8_t has_iova;
+	uint32_t in_submit;            /* submissions using this BO in flight in sweet_submit */
+	uint64_t size;                 /* requested size rounded to 4 KiB (a lower bound on the kernel's page size) */
+	uint64_t iova;
+};
+struct bo_free {
+	uint32_t handle;
+	uint32_t flags;
+	uint32_t last_fence;
+	uint64_t size;
+	uint64_t iova;
+	uint64_t seq;
+	uint8_t has_iova;
+};
+static pthread_mutex_t g_bc_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct bo_live g_bc_live[BO_CACHE_HANDLES];
+static struct bo_free g_bc_free[BO_CACHE_MAX_FREE];
+static unsigned g_bc_free_n;
+static uint64_t g_bc_free_bytes, g_bc_seq;
+static uint32_t g_bc_done_fence;       /* highest fence a WAIT_FENCE has confirmed complete; the ring is in order */
+static uint64_t g_bc_new_ns, g_bc_new_max, g_bc_close_ns, g_bc_close_max;
+static unsigned long g_bc_new_n, g_bc_close_n, g_bc_hit_n, g_bc_cached_n;
+
+static int
+fence_after(uint32_t a, uint32_t b)
+{
+	return (int32_t)(a - b) > 0;
+}
+
+/* called with g_bc_lock held */
+static int
+fence_done_locked(uint32_t fence)
+{
+	return fence == 0 || !fence_after(fence, g_bc_done_fence);
+}
+
+static void
+bo_cache_note_done(uint32_t fence)
+{
+	if (fence == 0) {
+		return;
+	}
+	pthread_mutex_lock(&g_bc_lock);
+	if (fence_after(fence, g_bc_done_fence)) {
+		g_bc_done_fence = fence;
+	}
+	pthread_mutex_unlock(&g_bc_lock);
+}
+
+/* One non-blocking WAIT_FENCE poll, used only when a cached BO's last fence is not known done yet. */
+static int
+bo_fence_probe(uint32_t fence)
+{
+	struct sweet_msm_wait_fence w;
+	uint8_t out[64];
+	size_t outsz = sizeof(out);
+
+	memset(&w, 0, sizeof(w));
+	w.fence = fence;
+	w.queueid = 0;
+	if (IOConnectCallStructMethod(g_conn, SWEET_GPU_SEL_WAIT_FENCE, &w, sizeof(w), out, &outsz) != KERN_SUCCESS) {
+		return 0;
+	}
+	bo_cache_note_done(fence);
+	return 1;
+}
+
+static int
+bo_cache_take(uint64_t size, uint32_t flags, uint32_t *handle)
+{
+	if (size == 0) {
+		return 0;              /* let the kernel refuse it */
+	}
+	uint64_t need = (size + 4095ull) & ~4095ull;
+	uint32_t ro = flags & SWEET_MSM_BO_GPU_READONLY;
+	int probed = 0;
+
+	pthread_mutex_lock(&g_bc_lock);
+	for (;;) {
+		int best = -1, probe = -1;
+		for (unsigned i = 0; i < g_bc_free_n; i++) {
+			struct bo_free *e = &g_bc_free[i];
+			if (e->size < need) {
+				continue;
+			}
+			/* the kernel mapped those pages read-only (or writable): a read-only BO cannot serve a writable request */
+			if ((e->flags & SWEET_MSM_BO_GPU_READONLY) && !ro) {
+				continue;
+			}
+			if (!fence_done_locked(e->last_fence)) {
+				if (probe < 0 || fence_after(g_bc_free[probe].last_fence, e->last_fence)) {
+					probe = (int)i;
+				}
+				continue;
+			}
+			if (best < 0 || e->size < g_bc_free[best].size ||
+			    (e->size == g_bc_free[best].size && e->seq < g_bc_free[best].seq)) {
+				best = (int)i;
+			}
+		}
+		if (best >= 0) {
+			struct bo_free e = g_bc_free[best];
+			g_bc_free[best] = g_bc_free[--g_bc_free_n];
+			g_bc_free_bytes -= e.size;
+			if (e.handle > 0 && e.handle < BO_CACHE_HANDLES && !g_bc_live[e.handle].in_use) {
+				struct bo_live *l = &g_bc_live[e.handle];
+				memset(l, 0, sizeof(*l));
+				l->flags = e.flags;
+				l->in_use = 1;
+				l->size = e.size;
+				l->iova = e.iova;
+				l->has_iova = e.has_iova;
+				__atomic_add_fetch(&g_bc_hit_n, 1, __ATOMIC_RELAXED);
+				pthread_mutex_unlock(&g_bc_lock);
+				*handle = e.handle;
+				return 1;
+			}
+			continue;
+		}
+		if (probe < 0 || probed) {
+			pthread_mutex_unlock(&g_bc_lock);
+			return 0;
+		}
+		uint32_t f = g_bc_free[probe].last_fence;
+		probed = 1;
+		pthread_mutex_unlock(&g_bc_lock);
+		/* A BO whose fence is still pending may become reusable while we look: poll it once instead of waiting here. */
+		if (!bo_fence_probe(f)) {
+			return 0;
+		}
+		pthread_mutex_lock(&g_bc_lock);
+	}
+}
+
+static void
+bo_cache_note_new(uint32_t handle, uint64_t size, uint32_t flags)
+{
+	if (handle == 0 || handle >= BO_CACHE_HANDLES) {
+		return;
+	}
+	uint64_t actual = (size + 4095ull) & ~4095ull;
+	pthread_mutex_lock(&g_bc_lock);
+	struct bo_live *l = &g_bc_live[handle];
+	memset(l, 0, sizeof(*l));
+	l->flags = flags;
+	l->in_use = 1;
+	l->size = actual;
+	pthread_mutex_unlock(&g_bc_lock);
+}
+
+static int
+bo_cache_get_iova(uint32_t handle, uint64_t *iova)
+{
+	int ok = 0;
+	if (handle > 0 && handle < BO_CACHE_HANDLES) {
+		pthread_mutex_lock(&g_bc_lock);
+		struct bo_live *l = &g_bc_live[handle];
+		if (l->in_use && l->has_iova) {
+			*iova = l->iova;
+			ok = 1;
+		}
+		pthread_mutex_unlock(&g_bc_lock);
+	}
+	return ok;
+}
+
+static void
+bo_cache_note_iova(uint32_t handle, uint64_t iova)
+{
+	if (handle == 0 || handle >= BO_CACHE_HANDLES) {
+		return;
+	}
+	pthread_mutex_lock(&g_bc_lock);
+	struct bo_live *l = &g_bc_live[handle];
+	if (l->in_use && !l->has_iova) {
+		l->iova = iova;
+		l->has_iova = 1;
+	}
+	pthread_mutex_unlock(&g_bc_lock);
+}
+
+/* Called for a GEM_CLOSE of handle: returns 1 when the handle went into the cache (no kernel call), 0 to forward the
+ * close to the kernel (not a GEM_NEW BO, or too large for the cache). evict[] receives up to BO_CACHE_MAX_FREE old free
+ * handles whose kernel closes must run after the lock is dropped. */
+static int
+bo_cache_close(uint32_t handle, uint32_t *evict, unsigned *nev)
+{
+	*nev = 0;
+	if (handle == 0 || handle >= BO_CACHE_HANDLES) {
+		return 0;
+	}
+	pthread_mutex_lock(&g_bc_lock);
+	struct bo_live *l = &g_bc_live[handle];
+	if (!l->in_use) {
+		pthread_mutex_unlock(&g_bc_lock);
+		return 0;
+	}
+	/* A close racing a submit cannot know its fence yet: let the kernel's close wait for it. */
+	if (l->in_submit != 0) {
+		memset(l, 0, sizeof(*l));
+		pthread_mutex_unlock(&g_bc_lock);
+		return 0;
+	}
+	struct bo_free e = {
+		.handle = handle,
+		.flags = l->flags,
+		.last_fence = l->last_fence,
+		.size = l->size,
+		.iova = l->iova,
+		.seq = ++g_bc_seq,
+		.has_iova = l->has_iova,
+	};
+	memset(l, 0, sizeof(*l));
+	if (e.size > BO_CACHE_MAX_BYTES) {
+		pthread_mutex_unlock(&g_bc_lock);
+		return 0;
+	}
+	while ((g_bc_free_bytes + e.size > BO_CACHE_MAX_BYTES || g_bc_free_n >= BO_CACHE_MAX_FREE) && g_bc_free_n > 0) {
+		unsigned victim = 0;
+		for (unsigned i = 1; i < g_bc_free_n; i++) {
+			if (g_bc_free[i].seq < g_bc_free[victim].seq) {
+				victim = i;
+			}
+		}
+		struct bo_free v = g_bc_free[victim];
+		g_bc_free[victim] = g_bc_free[--g_bc_free_n];
+		g_bc_free_bytes -= v.size;
+		evict[(*nev)++] = v.handle;
+	}
+	g_bc_free[g_bc_free_n++] = e;
+	g_bc_free_bytes += e.size;
+	__atomic_add_fetch(&g_bc_cached_n, 1, __ATOMIC_RELAXED);
+	pthread_mutex_unlock(&g_bc_lock);
+	return 1;
+}
+
+static void
+bo_cache_kernel_close(uint32_t handle)
+{
+	struct sweet_gem_close a = { .handle = handle };
+	uint8_t out[64];
+	size_t outsz = sizeof(out);
+
+	if (IOConnectCallStructMethod(g_conn, SWEET_GPU_SEL_GEM_CLOSE, &a, sizeof(a), out, &outsz) == KERN_SUCCESS) {
+		__atomic_add_fetch(&g_bo_close, 1, __ATOMIC_RELAXED);
+		if (g_bolog > 0) {
+			pthread_mutex_lock(&g_leak_lock);
+			leak_close(handle);
+			pthread_mutex_unlock(&g_leak_lock);
+		}
+	}
+}
+
 /* One request: returns 0 or -errno. */
 static int
 sweet_call(uint32_t sel, void *data, size_t size)
@@ -564,6 +835,45 @@ sweet_call(uint32_t sel, void *data, size_t size)
 	bolog_poll();
 	if (want == 0 || want > sizeof(in)) {
 		return -ENOSYS;
+	}
+	if (g_bc_enabled && sel == SWEET_GPU_SEL_GEM_NEW && data && size >= want) {
+		struct sweet_msm_gem_new *g = data;
+		uint32_t h = 0;
+		if (bo_cache_take(g->size, g->flags, &h)) {
+			g->handle = h;
+			__atomic_add_fetch(&g_bo_new, 1, __ATOMIC_RELAXED);
+			if (g_bolog > 0) {
+				pthread_mutex_lock(&g_leak_lock);
+				leak_new(h, g->size);
+				pthread_mutex_unlock(&g_leak_lock);
+			}
+			return 0;
+		}
+	}
+	if (g_bc_enabled && sel == SWEET_GPU_SEL_GEM_INFO && data && size >= want) {
+		struct sweet_msm_gem_info *gi = data;
+		uint64_t iova;
+		if (gi->info == SWEET_MSM_INFO_GET_IOVA && bo_cache_get_iova(gi->handle, &iova)) {
+			gi->value = iova;
+			return 0;
+		}
+	}
+	if (g_bc_enabled && sel == SWEET_GPU_SEL_GEM_CLOSE && data && size >= want) {
+		struct sweet_gem_close *c = data;
+		uint32_t evict[BO_CACHE_MAX_FREE];
+		unsigned nev = 0;
+		if (bo_cache_close(c->handle, evict, &nev)) {
+			for (unsigned i = 0; i < nev; i++) {
+				bo_cache_kernel_close(evict[i]);
+			}
+			__atomic_add_fetch(&g_bo_close, 1, __ATOMIC_RELAXED);
+			if (g_bolog > 0) {
+				pthread_mutex_lock(&g_leak_lock);
+				leak_close(c->handle);
+				pthread_mutex_unlock(&g_leak_lock);
+			}
+			return 0;
+		}
 	}
 	if (sel == SWEET_GPU_SEL_GEM_MADVISE) {
 		/* The kernel never purges a BO: its MADVISE only checks the handle and answers retained = 1. Mesa's BO cache
@@ -587,19 +897,49 @@ sweet_call(uint32_t sel, void *data, size_t size)
 	if (sel == SWEET_GPU_SEL_WAIT_FENCE) {
 		clock_gettime(CLOCK_MONOTONIC, &t0);
 	}
+	int64_t bc_t0 = (sel == SWEET_GPU_SEL_GEM_NEW || sel == SWEET_GPU_SEL_GEM_CLOSE) ? mono_ns() : 0;
 	kern_return_t kr = IOConnectCallStructMethod(g_conn, sel, in, want, out, &outsz);
+	if (bc_t0) {
+		uint64_t dt = (uint64_t)(mono_ns() - bc_t0);
+		if (sel == SWEET_GPU_SEL_GEM_NEW) {
+			__atomic_add_fetch(&g_bc_new_ns, dt, __ATOMIC_RELAXED);
+			__atomic_add_fetch(&g_bc_new_n, 1, __ATOMIC_RELAXED);
+			if (dt > __atomic_load_n(&g_bc_new_max, __ATOMIC_RELAXED)) {
+				__atomic_store_n(&g_bc_new_max, dt, __ATOMIC_RELAXED);
+			}
+		} else {
+			__atomic_add_fetch(&g_bc_close_ns, dt, __ATOMIC_RELAXED);
+			__atomic_add_fetch(&g_bc_close_n, 1, __ATOMIC_RELAXED);
+			if (dt > __atomic_load_n(&g_bc_close_max, __ATOMIC_RELAXED)) {
+				__atomic_store_n(&g_bc_close_max, dt, __ATOMIC_RELAXED);
+			}
+		}
+	}
 	if (sel == SWEET_GPU_SEL_WAIT_FENCE && kr != KERN_SUCCESS) {
 		wait_failed((struct sweet_msm_wait_fence *)in, kr, &t0);
+	}
+	if (sel == SWEET_GPU_SEL_WAIT_FENCE && kr == KERN_SUCCESS) {
+		bo_cache_note_done(((const struct sweet_msm_wait_fence *)in)->fence);
 	}
 	if (g_trace && kr != KERN_SUCCESS && sel != SWEET_GPU_SEL_WAIT_FENCE) {
 		fprintf(stderr, "sweet_drm: selector %#x -> %#x\n", sel, kr);
 	}
 	if (kr == KERN_SUCCESS && sel == SWEET_GPU_SEL_GEM_NEW) {
 		__atomic_add_fetch(&g_bo_new, 1, __ATOMIC_RELAXED);
+		if (g_bc_enabled && outsz >= sizeof(struct sweet_msm_gem_new)) {
+			bo_cache_note_new(((const struct sweet_msm_gem_new *)out)->handle,
+			    ((const struct sweet_msm_gem_new *)in)->size, ((const struct sweet_msm_gem_new *)in)->flags);
+		}
 		if (g_bolog > 0 && outsz >= sizeof(struct sweet_msm_gem_new)) {
 			pthread_mutex_lock(&g_leak_lock);
 			leak_new(((const struct sweet_msm_gem_new *)out)->handle, ((const struct sweet_msm_gem_new *)in)->size);
 			pthread_mutex_unlock(&g_leak_lock);
+		}
+	}
+	if (g_bc_enabled && kr == KERN_SUCCESS && sel == SWEET_GPU_SEL_GEM_INFO && outsz >= sizeof(struct sweet_msm_gem_info)) {
+		const struct sweet_msm_gem_info *gi = (const struct sweet_msm_gem_info *)in;
+		if (gi->info == SWEET_MSM_INFO_GET_IOVA) {
+			bo_cache_note_iova(gi->handle, ((const struct sweet_msm_gem_info *)out)->value);
 		}
 	}
 	if (kr == KERN_SUCCESS && sel == SWEET_GPU_SEL_GEM_CLOSE) {
@@ -1094,6 +1434,22 @@ sweet_drm_submit_stats(uint64_t *ns, uint64_t *max, unsigned long *n, unsigned l
 	*bos = __atomic_load_n(&g_sub_bos, __ATOMIC_RELAXED);
 	*bomax = __atomic_load_n(&g_sub_bomax, __ATOMIC_RELAXED);
 }
+
+/* GEM_NEW/CLOSE kernel round trips and userspace cache hits, for the bgmtl split line. */
+EXPORT void
+sweet_drm_bo_stats(uint64_t *new_ns, uint64_t *new_max, unsigned long *new_n,
+                   uint64_t *close_ns, uint64_t *close_max, unsigned long *close_n,
+                   unsigned long *hit_n, unsigned long *cached_n)
+{
+	*new_ns = __atomic_load_n(&g_bc_new_ns, __ATOMIC_RELAXED);
+	*new_max = __atomic_load_n(&g_bc_new_max, __ATOMIC_RELAXED);
+	*new_n = __atomic_load_n(&g_bc_new_n, __ATOMIC_RELAXED);
+	*close_ns = __atomic_load_n(&g_bc_close_ns, __ATOMIC_RELAXED);
+	*close_max = __atomic_load_n(&g_bc_close_max, __ATOMIC_RELAXED);
+	*close_n = __atomic_load_n(&g_bc_close_n, __ATOMIC_RELAXED);
+	*hit_n = __atomic_load_n(&g_bc_hit_n, __ATOMIC_RELAXED);
+	*cached_n = __atomic_load_n(&g_bc_cached_n, __ATOMIC_RELAXED);
+}
 static int
 sweet_submit(void *data, unsigned long size)
 {
@@ -1136,6 +1492,7 @@ sweet_submit(void *data, unsigned long size)
 	k.flags &= ~(MSM_SUBMIT_SYNCOBJ_IN | MSM_SUBMIT_SYNCOBJ_OUT);
 	k.in_syncobjs = k.out_syncobjs = 0;
 	k.nr_in_syncobjs = k.nr_out_syncobjs = k.syncobj_stride = 0;
+	const struct sweet_msm_gem_submit_bo *sbos = (const struct sweet_msm_gem_submit_bo *)(uintptr_t)req->bos;
 	if (k.nr_cmds == 0) {
 		struct sweet_gpu_info info;
 		memset(&info, 0, sizeof(info));
@@ -1143,6 +1500,18 @@ sweet_submit(void *data, unsigned long size)
 		k.fence = info.last_fence;
 		k.fence_fd = -1;
 	} else {
+		/* Flag these BOs while the kernel submission runs: a GEM_CLOSE that races it must not enter the cache
+		 * without the fence this submit is about to hand out. */
+		if (g_bc_enabled && sbos && k.nr_bos <= 4096) {
+			pthread_mutex_lock(&g_bc_lock);
+			for (uint32_t i = 0; i < k.nr_bos; i++) {
+				uint32_t h = sbos[i].handle;
+				if (h > 0 && h < BO_CACHE_HANDLES && g_bc_live[h].in_use) {
+					g_bc_live[h].in_submit++;
+				}
+			}
+			pthread_mutex_unlock(&g_bc_lock);
+		}
 		int64_t t0 = mono_ns();
 		r = sweet_call(SWEET_GPU_SEL_GEM_SUBMIT, &k, sizeof(k));
 		uint64_t dt = (uint64_t)(mono_ns() - t0);
@@ -1153,6 +1522,21 @@ sweet_submit(void *data, unsigned long size)
 			__atomic_store_n(&g_sub_max, dt, __ATOMIC_RELAXED);
 		if (k.nr_bos > __atomic_load_n(&g_sub_bomax, __ATOMIC_RELAXED))
 			__atomic_store_n(&g_sub_bomax, k.nr_bos, __ATOMIC_RELAXED);
+		if (g_bc_enabled && sbos && k.nr_bos <= 4096) {
+			pthread_mutex_lock(&g_bc_lock);
+			for (uint32_t i = 0; i < k.nr_bos; i++) {
+				uint32_t h = sbos[i].handle;
+				if (h > 0 && h < BO_CACHE_HANDLES && g_bc_live[h].in_use) {
+					if (g_bc_live[h].in_submit > 0) {
+						g_bc_live[h].in_submit--;
+					}
+					if (r == 0 && k.fence != 0 && fence_after(k.fence, g_bc_live[h].last_fence)) {
+						g_bc_live[h].last_fence = k.fence;
+					}
+				}
+			}
+			pthread_mutex_unlock(&g_bc_lock);
+		}
 	}
 	if (r) {
 		return r;

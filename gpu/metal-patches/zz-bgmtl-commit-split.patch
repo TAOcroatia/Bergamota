@@ -35,7 +35,7 @@ index 185e67f..de0f1df 100644
  
  enum chl_stage { CHL_STAGE_VERTEX = 0, CHL_STAGE_FRAGMENT = 1, CHL_STAGE_COMPUTE = 0 };
 diff --git a/air/chl_vk.c b/air/chl_vk.c
-index 4921712..2cca55f 100644
+index 4921712..d2f3f0a 100644
 --- a/air/chl_vk.c
 +++ b/air/chl_vk.c
 @@ -6,6 +6,7 @@
@@ -282,7 +282,19 @@ index 4921712..2cca55f 100644
  int
  chl_texture_get(struct chl_texture *t, unsigned level, unsigned slice, const unsigned origin[3], const unsigned size[3],
                  void *bytes, size_t bytes_per_row, size_t bytes_per_image, char *why, size_t why_size)
-@@ -1968,12 +2078,14 @@ chl_cmdbuf_create(struct chl_device *d, char *why, size_t why_size)
+@@ -1756,8 +1866,9 @@ make_layout(struct chl_device *d, struct chl_layout *l, struct chl_stage_info *c
+             }
+          }
+       }
+-      if (!b[nb].pImmutableSamplers)
+-         ndesc++;
++      /* every binding, immutable samplers too: a push descriptor set holds one descriptor per binding, and
++       * flush_bindings now writes them all */
++      ndesc++;
+       nb++;
+    }
+    if (ndesc > d->props.limits.maxPerStageDescriptorSamplers + 64 || ndesc > 32) {
+@@ -1968,12 +2079,14 @@ chl_cmdbuf_create(struct chl_device *d, char *why, size_t why_size)
     d->vk.vkBeginCommandBuffer(cb->cb, &bi);
     cb->committed = cb->done = cb->failed = false;
     cb->done_fn = NULL;
@@ -297,7 +309,7 @@ index 4921712..2cca55f 100644
     return cb;
  }
  
-@@ -1984,6 +2096,13 @@ cb_retire(struct chl_cmdbuf *cb)
+@@ -1984,6 +2097,13 @@ cb_retire(struct chl_cmdbuf *cb)
     for (unsigned i = 0; i < cb->n_held; i++)
        obj_release(cb->held[i]);
     cb->n_held = 0;
@@ -311,7 +323,7 @@ index 4921712..2cca55f 100644
     pthread_mutex_lock(&d->free_lock);
     while (cb->slabs) {
        struct chl_slab *s = cb->slabs;
-@@ -2007,10 +2126,45 @@ cb_recycle(struct chl_cmdbuf *cb)
+@@ -2007,10 +2127,45 @@ cb_recycle(struct chl_cmdbuf *cb)
     pthread_mutex_unlock(&d->free_lock);
  }
  
@@ -357,7 +369,7 @@ index 4921712..2cca55f 100644
     if (cb->enc == ENC_RENDER)
        chl_render_end(cb);
     cb->enc = ENC_NONE;
-@@ -2021,15 +2175,46 @@ chl_cmdbuf_commit(struct chl_cmdbuf *cb, chl_done_fn done, void *ctx, char *why,
+@@ -2021,15 +2176,46 @@ chl_cmdbuf_commit(struct chl_cmdbuf *cb, chl_done_fn done, void *ctx, char *why,
     cb->done_fn = done;
     cb->done_ctx = ctx;
     cb->committed = true;
@@ -409,7 +421,7 @@ index 4921712..2cca55f 100644
     if (r == VK_SUCCESS) {
        pthread_mutex_lock(&d->done_lock);
        cb->next_inflight = NULL;
-@@ -2179,11 +2364,18 @@ chl_set_sampler(struct chl_cmdbuf *cb, unsigned stage, unsigned index, struct ch
+@@ -2179,79 +2365,113 @@ chl_set_sampler(struct chl_cmdbuf *cb, unsigned stage, unsigned index, struct ch
        cb_hold(cb, &s->o);
  }
  
@@ -429,7 +441,11 @@ index 4921712..2cca55f 100644
     VkWriteDescriptorSet w[32];
     VkDescriptorBufferInfo bi[32];
     VkDescriptorImageInfo ii[32];
-@@ -2194,64 +2386,86 @@ flush_bindings(struct chl_cmdbuf *cb, VkPipelineBindPoint bp, const struct chl_l
+    uint32_t push[64] = { 0 };
+    unsigned nw = 0;
+    for (unsigned i = 0; i < AIR_VK_MAX_BINDINGS; i++) {
+-      if (!l->bindings.type[i] || l->immutable[i])
++      if (!l->bindings.type[i])
           continue;
        if (nw == 32) {
           say(why, why_size, "more than 32 resources in one draw or dispatch");
@@ -530,7 +546,12 @@ index 4921712..2cca55f 100644
 +         } else {
 +            unsigned n = local - AIR_VK_SAMPLER_BINDING;
 +            struct chl_sampler *s = sb->smp[n];
-+            cand = (VkDescriptorImageInfo){ s ? s->vk : d->default_sampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED };
++            /* A push descriptor set has no allocation of its own, so nothing initializes the immutable samplers
++             * in it: the set only gets them if this push names the binding (Turnip copies the layout's sampler
++             * into the set for a write to an immutable binding, as does RADV). Leaving them out left the shader
++             * sampling with whatever bytes the push set's host memory happened to hold. */
++            cand = (VkDescriptorImageInfo){ l->immutable[i] ? l->immutable[i] : s ? s->vk : d->default_sampler,
++                                            VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED };
 +         }
 +         if (!changed) {
 +            VkDescriptorImageInfo *old = &cb->pushed[bpi][i].i;
@@ -547,7 +568,7 @@ index 4921712..2cca55f 100644
     }
     /* the null mask covers the texture slots of the stage the shader reads, bound or not */
     for (unsigned stage = 0; stage < 2; stage++)
-@@ -2260,11 +2474,14 @@ flush_bindings(struct chl_cmdbuf *cb, VkPipelineBindPoint bp, const struct chl_l
+@@ -2260,11 +2480,14 @@ flush_bindings(struct chl_cmdbuf *cb, VkPipelineBindPoint bp, const struct chl_l
              push[stage * 32 + AIR_PUSH_NULL_MASK_WORD] |= 1u << n;
     if (nw)
        d->vk.vkCmdPushDescriptorSetKHR(cb->cb, bp, l->layout, 0, nw, w);

@@ -1,0 +1,1759 @@
+diff --git a/test/bg_matrix.metal b/test/bg_matrix.metal
+new file mode 100644
+index 0000000..3ec5efb
+--- /dev/null
++++ b/test/bg_matrix.metal
+@@ -0,0 +1,259 @@
++// SPDX-License-Identifier: MIT
++// Shaders for the BGMTLDevice feature matrix (gpu/metal/test/bgmtl_matrix_probe.m).
++//
++// Every case is independent and checked analytically by the probe on the CPU: the shaders only move the data through
++// the feature under test, so a wrong answer names the feature rather than an iOS surface.
++#include <metal_stdlib>
++using namespace metal;
++
++// ---- vertex attributes: one interleaved stream with every delivery type the driver claims -------------------------
++struct MXAttrIn {
++   float4 pos [[attribute(0)]];     // MTLVertexFormatFloat4
++   float4 c0  [[attribute(1)]];     // MTLVertexFormatUChar4Normalized
++   float4 c1  [[attribute(2)]];     // MTLVertexFormatUShort4Normalized
++   float4 c2  [[attribute(3)]];     // MTLVertexFormatChar4Normalized
++   uint4  u0  [[attribute(4)]];     // MTLVertexFormatUChar4
++   int2   s0  [[attribute(5)]];     // MTLVertexFormatShort2
++   half4  h0  [[attribute(6)]];     // MTLVertexFormatHalf4
++   float4 c3  [[attribute(7)]];     // MTLVertexFormatUChar4Normalized_BGRA
++};
++struct MXAttrOut {
++   float4 pos [[position]];
++   float4 c0 [[flat]];
++   float4 c1 [[flat]];
++   float4 c2 [[flat]];
++   uint4  u0 [[flat]];
++   int2   s0 [[flat]];
++   half4  h0 [[flat]];
++   float4 c3 [[flat]];
++};
++vertex MXAttrOut
++mx_vs_attr(MXAttrIn in [[stage_in]])
++{
++   MXAttrOut o;
++   o.pos = in.pos;
++   o.c0 = in.c0;
++   o.c1 = in.c1;
++   o.c2 = in.c2;
++   o.u0 = in.u0;
++   o.s0 = in.s0;
++   o.h0 = in.h0;
++   o.c3 = in.c3;
++   return o;
++}
++fragment float4
++mx_fs_attr(MXAttrOut in [[stage_in]], constant uint &mode [[buffer(0)]])
++{
++   switch (mode) {
++   case 0: return in.c0;
++   case 1: return in.c1;
++   case 2: return in.c2 * 0.5 + 0.5;
++   case 3: return float4(in.u0) / 255.0;
++   case 4: return float4(float(in.s0.x) / 32767.0, float(in.s0.y) / 32767.0, 0.0, 1.0);
++   case 5: return float4(in.h0);
++   case 6: return in.c3;
++   default: return float4(0.0, 0.0, 0.0, 1.0);
++   }
++}
++
++// ---- vertex streams: two buffers, per-instance step, instance_id, setVertexBytes transform ------------------------
++struct MXStreamIn {
++   float4 pos   [[attribute(0)]];   // buffer 0, per vertex: NDC
++   float4 off   [[attribute(1)]];   // buffer 1, per instance: NDC offset
++   float4 color [[attribute(2)]];   // buffer 1, per instance
++};
++struct MXStreamOut {
++   float4 pos [[position]];
++   float4 color [[flat]];
++};
++struct MXStreamXf { float4 scale; float4 offset; };
++vertex MXStreamOut
++mx_vs_stream(MXStreamIn in [[stage_in]], constant MXStreamXf &xf [[buffer(2)]], uint iid [[instance_id]])
++{
++   MXStreamOut o;
++   o.pos = in.pos * xf.scale + xf.offset + in.off;
++   o.color = in.color;
++   if (iid == 1)
++      o.color.r = 0.25;
++   return o;
++}
++fragment float4
++mx_fs_stream(MXStreamOut in [[stage_in]])
++{
++   return in.color;
++}
++
++// ---- full-screen triangle for the texture, constant and cross-pass cases -------------------------------------------
++struct MXFullOut { float4 pos [[position]]; float2 uv; };
++vertex MXFullOut
++mx_vs_full(uint vid [[vertex_id]])
++{
++   const float2 p[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };
++   MXFullOut o;
++   o.pos = float4(p[vid], 0.0, 1.0);
++   o.uv = p[vid] * 0.5 + 0.5;
++   return o;
++}
++
++// explicit sampler at slot 0/1, texture at slot 0/3, a pushed constant colour and a fragment constant at buffer 0 or 1
++fragment float4
++mx_fs_tex0(MXFullOut in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]],
++           constant float4 &tint [[buffer(0)]])
++{
++   return t.sample(s, in.uv) * tint;
++}
++fragment float4
++mx_fs_tex3(MXFullOut in [[stage_in]], texture2d<float> t [[texture(3)]], sampler s [[sampler(1)]],
++           constant float4 &tint [[buffer(0)]])
++{
++   return t.sample(s, in.uv) * tint;
++}
++// the constexpr form: AIR's inline sampler state is an immutable descriptor in the pipeline layout
++fragment float4
++mx_fs_inline0(MXFullOut in [[stage_in]], texture2d<float> t [[texture(0)]], constant float4 &tint [[buffer(0)]])
++{
++   constexpr sampler s(filter::nearest, address::clamp_to_edge);
++   return t.sample(s, in.uv) * tint;
++}
++fragment float4
++mx_fs_inline3(MXFullOut in [[stage_in]], texture2d<float> t [[texture(3)]], constant float4 &tint [[buffer(0)]])
++{
++   constexpr sampler s(filter::nearest, address::clamp_to_edge);
++   return t.sample(s, in.uv) * tint;
++}
++fragment float4
++mx_fs_const0(MXFullOut in [[stage_in]], constant float4 &c [[buffer(0)]])
++{
++   return c;
++}
++fragment float4
++mx_fs_const1(MXFullOut in [[stage_in]], constant float4 &c [[buffer(0)]], constant float4 &d [[buffer(1)]])
++{
++   return c + d;
++}
++
++// ---- texture formats: read/write/sample ---------------------------------------------------------------------------
++kernel void
++mx_tex_read(texture2d<float, access::read> t [[texture(0)]], device float4 *out [[buffer(0)]],
++            uint2 gid [[thread_position_in_grid]])
++{
++   if (gid.x < t.get_width() && gid.y < t.get_height())
++      out[gid.y * t.get_width() + gid.x] = t.read(gid);
++}
++kernel void
++mx_tex_write(texture2d<float, access::write> t [[texture(0)]], constant float4 &c [[buffer(0)]],
++             uint2 gid [[thread_position_in_grid]])
++{
++   if (gid.x < t.get_width() && gid.y < t.get_height())
++      t.write(c, gid);
++}
++kernel void
++mx_tex_array_read(texture2d_array<float, access::read> t [[texture(0)]], device float4 *out [[buffer(0)]],
++                  constant uint &slice [[buffer(1)]], uint2 gid [[thread_position_in_grid]])
++{
++   if (gid.x < t.get_width() && gid.y < t.get_height())
++      out[gid.y * t.get_width() + gid.x] = t.read(gid, slice);
++}
++kernel void
++mx_tex_sample_uv(texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], device float4 *out [[buffer(0)]],
++                 constant float2 *uvs [[buffer(1)]], uint gid [[thread_position_in_grid]])
++{
++   out[gid] = t.sample(s, uvs[gid]);
++}
++kernel void
++mx_tex_sample_lod(texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], device float4 *out [[buffer(0)]],
++                  constant float2 &uv [[buffer(1)]], uint gid [[thread_position_in_grid]])
++{
++   out[gid] = t.sample(s, uv, level(float(gid)));
++}
++kernel void
++mx_tex_array_sample(texture2d_array<float> t [[texture(0)]], sampler s [[sampler(0)]], device float4 *out [[buffer(0)]],
++                    constant float2 &uv [[buffer(1)]], constant uint &slice [[buffer(2)]],
++                    uint gid [[thread_position_in_grid]])
++{
++   if (gid == 0)
++      out[0] = t.sample(s, uv, slice);
++}
++
++// ---- render passes -----------------------------------------------------------------------------------------------
++struct MXColorIn {
++   float4 pos [[attribute(0)]];
++   float4 color [[attribute(1)]];
++};
++struct MXColorOut {
++   float4 pos [[position]];
++   float4 color [[flat]];
++};
++vertex MXColorOut
++mx_vs_color(MXColorIn in [[stage_in]])
++{
++   MXColorOut o;
++   o.pos = in.pos;
++   o.color = in.color;
++   return o;
++}
++fragment float4
++mx_fs_color(MXColorOut in [[stage_in]])
++{
++   return in.color;
++}
++
++struct MXTwoOut { float4 a [[color(0)]]; float4 b [[color(1)]]; };
++fragment MXTwoOut
++mx_fs_two(MXColorOut in [[stage_in]])
++{
++   MXTwoOut o;
++   o.a = in.color;
++   o.b = in.color.bgra;
++   return o;
++}
++
++// framebuffer fetch: the colour already in the attachment is the second parameter
++fragment float4
++mx_fs_fetch(MXColorOut in [[stage_in]], float4 prev [[color(0)]])
++{
++   return prev + in.color;
++}
++
++// ---- compute -----------------------------------------------------------------------------------------------------
++kernel void
++mx_tg_sum_dynamic(device const uint *in [[buffer(0)]], device uint *out [[buffer(1)]],
++                  threadgroup uint *scratch [[threadgroup(0)]],
++                  uint lid [[thread_position_in_threadgroup]], uint tg [[threadgroup_position_in_grid]])
++{
++   scratch[lid] = in[tg * 64 + lid];
++   threadgroup_barrier(mem_flags::mem_threadgroup);
++   if (lid == 0) {
++      uint s = 0;
++      for (uint i = 0; i < 64; i++)
++         s += scratch[i];
++      out[tg] = s;
++   }
++}
++kernel void
++mx_tg_sum_static(device const uint *in [[buffer(0)]], device uint *out [[buffer(1)]],
++                 uint lid [[thread_position_in_threadgroup]], uint tg [[threadgroup_position_in_grid]])
++{
++   threadgroup uint scratch[64];
++   scratch[lid] = in[tg * 64 + lid];
++   threadgroup_barrier(mem_flags::mem_threadgroup);
++   if (lid == 0) {
++      uint s = 0;
++      for (uint i = 0; i < 64; i++)
++         s += scratch[i];
++      out[tg] = s;
++   }
++}
++kernel void
++mx_scale(device const float *in [[buffer(0)]], device float *out [[buffer(1)]], constant float &s [[buffer(2)]],
++         uint gid [[thread_position_in_grid]])
++{
++   out[gid] = in[gid] * s;
++}
++kernel void
++mx_add(device const float *a [[buffer(0)]], device const float *b [[buffer(1)]], device float *out [[buffer(2)]],
++       constant uint &n [[buffer(3)]], uint gid [[thread_position_in_grid]])
++{
++   if (gid < n)
++      out[gid] = a[gid] + b[gid];
++}
+diff --git a/test/bgmtl_matrix_probe.m b/test/bgmtl_matrix_probe.m
+new file mode 100644
+index 0000000..dbe835a
+--- /dev/null
++++ b/test/bgmtl_matrix_probe.m
+@@ -0,0 +1,1467 @@
++// SPDX-License-Identifier: MIT
++// Systematic GPU feature matrix for BGMTLDevice (test process only, nothing registered). Each case independently drives one
++// Metal feature end to end through the shim (air_probe -> AIR -> NIR -> Turnip -> Adreno 630) and checks the result
++// analytically on the CPU, so a failure names the feature rather than an iOS surface.
++//   bgmtl_matrix_probe bg_matrix.metallib [--list | PREFIX]
++// Every case prints a header and "ok"/"FAIL"; the exit status is nonzero if any check failed. Cases do not depend on each
++// other's state, so any one can be run alone by prefix (e.g. "tex.", "pass.depth").
++#import <Foundation/Foundation.h>
++#import <Metal/Metal.h>
++#include <math.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++extern id bgmtl_create_device(void);
++
++static id g_dev, g_queue, g_lib;
++static int g_pass, g_fail;
++static const char *g_cur = "";
++
++#define CHECK(cond, ...) do { if (cond) { g_pass++; } else { g_fail++; printf("  FAIL [%s]: ", g_cur); printf(__VA_ARGS__); printf("\n"); } } while (0)
++
++static BOOL
++run(id cb, const char *what)
++{
++   [cb commit];
++   [cb waitUntilCompleted];
++   BOOL ok = [cb status] == MTLCommandBufferStatusCompleted;
++   if (!ok)
++      printf("  command buffer %s: status %ld error %s\n", what, (long)[cb status],
++             [cb error] ? [[[cb error] localizedDescription] UTF8String] : "none");
++   CHECK(ok, "command buffer completed (%s)", what);
++   return ok;
++}
++
++static id
++compute_pso(const char *fn)
++{
++   id f = [g_lib newFunctionWithName:[NSString stringWithUTF8String:fn]];
++   NSError *e = nil;
++   id p = f ? [g_dev newComputePipelineStateWithFunction:f error:&e] : nil;
++   if (!p) printf("  compute pipeline %s: %s\n", fn, e ? [[e localizedDescription] UTF8String] : "no function");
++   CHECK(p != nil, "compute pipeline %s exists", fn);
++   return p;
++}
++
++static id
++render_pso_vd(const char *vs, const char *fs, MTLVertexDescriptor *vd, MTLPixelFormat fmt, MTLPixelFormat fmt1,
++              MTLPixelFormat dsfmt)
++{
++   MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor alloc] init];
++   pd.vertexFunction = [g_lib newFunctionWithName:[NSString stringWithUTF8String:vs]];
++   pd.fragmentFunction = fs ? [g_lib newFunctionWithName:[NSString stringWithUTF8String:fs]] : nil;
++   pd.vertexDescriptor = vd;
++   pd.colorAttachments[0].pixelFormat = fmt;
++   if (fmt1) pd.colorAttachments[1].pixelFormat = fmt1;
++   if (dsfmt) pd.depthAttachmentPixelFormat = dsfmt;
++   NSError *e = nil;
++   id p = (pd.vertexFunction && pd.fragmentFunction) ? [g_dev newRenderPipelineStateWithDescriptor:pd error:&e] : nil;
++   if (!p)
++      printf("  render pipeline %s/%s: %s\n", vs, fs ? fs : "-", e ? [[e localizedDescription] UTF8String] : "no function");
++   CHECK(p != nil, "render pipeline %s/%s exists", vs, fs ? fs : "-");
++   return p;
++}
++
++static id
++mk_tex(MTLPixelFormat fmt, NSUInteger w, NSUInteger h, NSUInteger usage, BOOL mip)
++{
++   MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:w height:h mipmapped:mip ? YES : NO];
++   d.usage = usage;
++   d.storageMode = MTLStorageModeShared;
++   id t = [g_dev newTextureWithDescriptor:d];
++   CHECK(t != nil, "texture %lux%lu fmt %lu created", (unsigned long)w, (unsigned long)h, (unsigned long)fmt);
++   return t;
++}
++
++static id
++mk_sampler(BOOL linear, BOOL mip)
++{
++   MTLSamplerDescriptor *d = [[MTLSamplerDescriptor alloc] init];
++   d.minFilter = linear ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
++   d.magFilter = linear ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
++   d.mipFilter = mip ? MTLSamplerMipFilterNearest : MTLSamplerMipFilterNotMipmapped;
++   d.sAddressMode = d.tAddressMode = d.rAddressMode = MTLSamplerAddressModeClampToEdge;
++   d.lodMinClamp = 0;
++   d.lodMaxClamp = 10;
++   d.normalizedCoordinates = YES;
++   id s = [g_dev newSamplerStateWithDescriptor:d];
++   CHECK(s != nil, "sampler state created");
++   return s;
++}
++
++static uint16_t
++half_bits(float f)
++{
++   __fp16 h = (__fp16)f;
++   uint16_t u;
++   memcpy(&u, &h, 2);
++   return u;
++}
++
++static void
++expect_px(const char *what, const uint8_t *px, unsigned w, unsigned h, unsigned x, unsigned y,
++          float r, float g, float b, float a, float tol)
++{
++   CHECK(x < w && y < h, "%s pixel (%u,%u) in bounds", what, x, y);
++   if (x >= w || y >= h) return;
++   const uint8_t *p = px + ((size_t)y * w + x) * 4;   // BGRA8
++   float got[4] = { p[2] / 255.0f, p[1] / 255.0f, p[0] / 255.0f, p[3] / 255.0f };
++   float want[4] = { r, g, b, a };
++   BOOL ok = YES;
++   for (int i = 0; i < 4; i++)
++      if (fabsf(got[i] - want[i]) > tol) ok = NO;
++   CHECK(ok, "%s @(%u,%u): got %.3f %.3f %.3f %.3f want %.3f %.3f %.3f %.3f", what, x, y,
++         got[0], got[1], got[2], got[3], r, g, b, a);
++}
++
++static void
++expect_f4(const char *what, const float *got, float r, float g, float b, float a, float tol)
++{
++   BOOL ok = fabsf(got[0] - r) <= tol && fabsf(got[1] - g) <= tol && fabsf(got[2] - b) <= tol && fabsf(got[3] - a) <= tol;
++   CHECK(ok, "%s: got %.4f %.4f %.4f %.4f want %.4f %.4f %.4f %.4f", what, got[0], got[1], got[2], got[3], r, g, b, a);
++}
++
++// A full-target quad as two triangles for the attribute-fed pipelines (mx_vs_color: float4 position + float4 colour).
++struct CVtx { float pos[4]; float col[4]; };
++
++static id
++fs_quad_vb(float r, float g, float b, float a)
++{
++   struct CVtx v[6];
++   static const float xs[6] = { -1, 1, 1, -1, 1, -1 }, ys[6] = { -1, -1, 1, -1, 1, 1 };
++   for (int i = 0; i < 6; i++) {
++      v[i].pos[0] = xs[i]; v[i].pos[1] = ys[i]; v[i].pos[2] = 0; v[i].pos[3] = 1;
++      v[i].col[0] = r; v[i].col[1] = g; v[i].col[2] = b; v[i].col[3] = a;
++   }
++   return [g_dev newBufferWithBytes:v length:sizeof(v) options:0];
++}
++
++static id
++quad_vb_depth(float x0, float y0, float x1, float y1, float z, float r, float g, float b, float a)
++{
++   struct CVtx v[6];
++   float xs[6] = { x0, x1, x1, x0, x1, x0 }, ys[6] = { y0, y0, y1, y0, y1, y1 };
++   for (int i = 0; i < 6; i++) {
++      v[i].pos[0] = xs[i]; v[i].pos[1] = ys[i]; v[i].pos[2] = z; v[i].pos[3] = 1;
++      v[i].col[0] = r; v[i].col[1] = g; v[i].col[2] = b; v[i].col[3] = a;
++   }
++   return [g_dev newBufferWithBytes:v length:sizeof(v) options:0];
++}
++
++static MTLVertexDescriptor *
++color_vd(void)
++{
++   MTLVertexDescriptor *vd = [MTLVertexDescriptor vertexDescriptor];
++   vd.attributes[0].format = MTLVertexFormatFloat4; vd.attributes[0].offset = 0;  vd.attributes[0].bufferIndex = 0;
++   vd.attributes[1].format = MTLVertexFormatFloat4; vd.attributes[1].offset = 16; vd.attributes[1].bufferIndex = 0;
++   vd.layouts[0].stride = 32;
++   return vd;
++}
++
++static MTLVertexDescriptor *
++attr_vd(void)
++{
++   MTLVertexDescriptor *vd = [MTLVertexDescriptor vertexDescriptor];
++   vd.attributes[0].format = MTLVertexFormatFloat4;                 vd.attributes[0].offset = 0;  vd.attributes[0].bufferIndex = 0;
++   vd.attributes[1].format = MTLVertexFormatUChar4Normalized;       vd.attributes[1].offset = 16; vd.attributes[1].bufferIndex = 0;
++   vd.attributes[2].format = MTLVertexFormatUShort4Normalized;      vd.attributes[2].offset = 20; vd.attributes[2].bufferIndex = 0;
++   vd.attributes[3].format = MTLVertexFormatChar4Normalized;        vd.attributes[3].offset = 28; vd.attributes[3].bufferIndex = 0;
++   vd.attributes[4].format = MTLVertexFormatUChar4;                 vd.attributes[4].offset = 32; vd.attributes[4].bufferIndex = 0;
++   vd.attributes[5].format = MTLVertexFormatShort2;                 vd.attributes[5].offset = 36; vd.attributes[5].bufferIndex = 0;
++   vd.attributes[6].format = MTLVertexFormatHalf4;                  vd.attributes[6].offset = 40; vd.attributes[6].bufferIndex = 0;
++   vd.attributes[7].format = MTLVertexFormatUChar4Normalized_BGRA;  vd.attributes[7].offset = 48; vd.attributes[7].bufferIndex = 0;
++   vd.layouts[0].stride = 64;
++   return vd;
++}
++
++static void
++attr_vertex(uint8_t *v, float x, float y)
++{
++   memset(v, 0, 64);
++   float pos[4] = { x, y, 0, 1 };
++   memcpy(v + 0, pos, 16);
++   uint8_t c0[4] = { 255, 128, 0, 255 };
++   memcpy(v + 16, c0, 4);
++   uint16_t c1[4] = { 65535, 32768, 0, 65535 };
++   memcpy(v + 20, c1, 8);
++   int8_t c2[4] = { 127, -128, 0, 127 };
++   memcpy(v + 28, c2, 4);
++   uint8_t u0[4] = { 255, 128, 0, 255 };
++   memcpy(v + 32, u0, 4);
++   int16_t s0[2] = { 32767, 16384 };
++   memcpy(v + 36, s0, 4);
++   uint16_t h0[4] = { half_bits(1.0f), half_bits(0.5f), half_bits(0.25f), half_bits(1.0f) };
++   memcpy(v + 40, h0, 8);
++   uint8_t c3[4] = { 0, 64, 255, 255 };   // BGRA in memory: B=0 G=64 R=255 A=255
++   memcpy(v + 48, c3, 4);
++}
++
++// ---------------------------------------------------------------------------------------------------------------------
++// attr.*: interleaved vertex descriptor, every MTLVertexFormat delivery type the driver claims
++static void
++check_attr_modes(id pso, id vb, NSUInteger voff)
++{
++   static const float want[7][4] = {
++      { 1.0f, 128.0f / 255.0f, 0.0f, 1.0f },           // UChar4Normalized
++      { 1.0f, 32768.0f / 65535.0f, 0.0f, 1.0f },       // UShort4Normalized
++      { 1.0f, 0.0f, 0.5f, 1.0f },                      // Char4Normalized * 0.5 + 0.5
++      { 1.0f, 128.0f / 255.0f, 0.0f, 1.0f },           // UChar4
++      { 1.0f, 16384.0f / 32767.0f, 0.0f, 1.0f },       // Short2
++      { 1.0f, 0.5f, 0.25f, 1.0f },                     // Half4
++      { 1.0f, 64.0f / 255.0f, 0.0f, 1.0f },            // UChar4Normalized_BGRA
++   };
++   for (unsigned mode = 0; mode < 7; mode++) {
++      id rt = mk_tex(MTLPixelFormatBGRA8Unorm, 64, 64, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead, NO);
++      MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
++      rp.colorAttachments[0].texture = rt;
++      rp.colorAttachments[0].loadAction = MTLLoadActionClear;
++      rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
++      rp.colorAttachments[0].storeAction = MTLStoreActionStore;
++      id cb = [g_queue commandBuffer];
++      id e = [cb renderCommandEncoderWithDescriptor:rp];
++      [e setRenderPipelineState:pso];
++      [e setVertexBuffer:vb offset:voff atIndex:0];
++      [e setFragmentBytes:&mode length:sizeof(mode) atIndex:0];
++      [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
++      [e endEncoding];
++      if (!run(cb, "attr draw")) continue;
++      uint8_t px[64 * 64 * 4];
++      [rt getBytes:px bytesPerRow:64 * 4 fromRegion:MTLRegionMake2D(0, 0, 64, 64) mipmapLevel:0];
++      char what[64];
++      snprintf(what, sizeof(what), "mode %u", mode);
++      expect_px(what, px, 64, 64, 32, 32, want[mode][0], want[mode][1], want[mode][2], want[mode][3], 0.012f);
++   }
++}
++
++static void
++case_attr_layout(void)
++{
++   uint8_t verts[3 * 64];
++   attr_vertex(verts + 0, -1, -1);
++   attr_vertex(verts + 64, 3, -1);
++   attr_vertex(verts + 128, -1, 3);
++   id vb = [g_dev newBufferWithBytes:verts length:sizeof(verts) options:0];
++   id pso = render_pso_vd("mx_vs_attr", "mx_fs_attr", attr_vd(), MTLPixelFormatBGRA8Unorm, 0, 0);
++   if (!vb || !pso) return;
++   check_attr_modes(pso, vb, 0);
++}
++
++static void
++case_attr_offset(void)
++{
++   uint8_t buf[512];
++   memset(buf, 0, sizeof(buf));
++   attr_vertex(buf + 128, -1, -1);
++   attr_vertex(buf + 128 + 64, 3, -1);
++   attr_vertex(buf + 128 + 128, -1, 3);
++   id vb = [g_dev newBufferWithBytes:buf length:sizeof(buf) options:0];
++   id pso = render_pso_vd("mx_vs_attr", "mx_fs_attr", attr_vd(), MTLPixelFormatBGRA8Unorm, 0, 0);
++   if (!vb || !pso) return;
++   check_attr_modes(pso, vb, 128);
++}
++
++// ---------------------------------------------------------------------------------------------------------------------
++// stream.buffers: two streams, per-instance step, [[instance_id]], setVertexBytes and a binding offset on the instanced stream
++static void
++case_stream_buffers(void)
++{
++   struct { float pos[4]; } pos[6];
++   static const float xs[6] = { -1, 0, 0, -1, 0, -1 }, ys[6] = { -1, -1, 1, -1, 1, 1 };
++   for (int i = 0; i < 6; i++) { pos[i].pos[0] = xs[i]; pos[i].pos[1] = ys[i]; pos[i].pos[2] = 0; pos[i].pos[3] = 1; }
++   struct { float off[4]; float col[4]; } inst[4];
++   memset(inst, 0, sizeof(inst));
++   // the instance records start at byte 32 so the binding offset is exercised too
++   inst[1].off[0] = 0;    inst[1].col[0] = 1; inst[1].col[3] = 1;
++   inst[2].off[0] = 1.0f; inst[2].col[2] = 1; inst[2].col[3] = 1;
++   id vb0 = [g_dev newBufferWithBytes:pos length:sizeof(pos) options:0];
++   id vb1 = [g_dev newBufferWithBytes:inst length:sizeof(inst) options:0];
++   float xf[8] = { 0.5f, 1, 1, 1, 0, 0, 0, 0 };   // scale (0.5,1,1,1), offset 0
++
++   MTLVertexDescriptor *vd = [MTLVertexDescriptor vertexDescriptor];
++   vd.attributes[0].format = MTLVertexFormatFloat4; vd.attributes[0].offset = 0;  vd.attributes[0].bufferIndex = 0;
++   vd.attributes[1].format = MTLVertexFormatFloat4; vd.attributes[1].offset = 0;  vd.attributes[1].bufferIndex = 1;
++   vd.attributes[2].format = MTLVertexFormatFloat4; vd.attributes[2].offset = 16; vd.attributes[2].bufferIndex = 1;
++   vd.layouts[0].stride = 16;
++   vd.layouts[0].stepFunction = MTLVertexStepFunctionPerVertex;
++   vd.layouts[0].stepRate = 1;
++   vd.layouts[1].stride = 32;
++   vd.layouts[1].stepFunction = MTLVertexStepFunctionPerInstance;
++   vd.layouts[1].stepRate = 1;
++   id pso = render_pso_vd("mx_vs_stream", "mx_fs_stream", vd, MTLPixelFormatBGRA8Unorm, 0, 0);
++   if (!vb0 || !vb1 || !pso) return;
++
++   id rt = mk_tex(MTLPixelFormatBGRA8Unorm, 64, 64, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead, NO);
++   MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
++   rp.colorAttachments[0].texture = rt;
++   rp.colorAttachments[0].loadAction = MTLLoadActionClear;
++   rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
++   rp.colorAttachments[0].storeAction = MTLStoreActionStore;
++   id cb = [g_queue commandBuffer];
++   id e = [cb renderCommandEncoderWithDescriptor:rp];
++   [e setRenderPipelineState:pso];
++   [e setVertexBuffer:vb0 offset:0 atIndex:0];
++   [e setVertexBuffer:vb1 offset:32 atIndex:1];
++   [e setVertexBytes:xf length:sizeof(xf) atIndex:2];
++   [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6 instanceCount:2];
++   [e endEncoding];
++   if (!run(cb, "stream draw")) return;
++   uint8_t px[64 * 64 * 4];
++   [rt getBytes:px bytesPerRow:64 * 4 fromRegion:MTLRegionMake2D(0, 0, 64, 64) mipmapLevel:0];
++   // instance 0 covers NDC x [-0.5,0] = pixels 16..32, instance 1 covers [0.5,1] = pixels 48..64
++   expect_px("instance 0 (vertex stream, setVertexBytes scale)", px, 64, 64, 24, 32, 1.0f, 0.0f, 0.0f, 1.0f, 0.01f);
++   expect_px("instance 0 top", px, 64, 64, 20, 4, 1.0f, 0.0f, 0.0f, 1.0f, 0.01f);
++   expect_px("instance 1 (per-instance offset + instance_id)", px, 64, 64, 56, 32, 0.25f, 0.0f, 1.0f, 1.0f, 0.01f);
++   expect_px("gap between instances", px, 64, 64, 40, 32, 0.0f, 0.0f, 0.0f, 1.0f, 0.01f);
++   expect_px("outside left", px, 64, 64, 4, 32, 0.0f, 0.0f, 0.0f, 1.0f, 0.01f);
++}
++
++// ---------------------------------------------------------------------------------------------------------------------
++// const.push / const.offset: setFragmentBytes and fragment buffer offsets across alternating draws
++static void
++case_const_push(void)
++{
++   id pso = render_pso_vd("mx_vs_full", "mx_fs_const0", nil, MTLPixelFormatBGRA8Unorm, 0, 0);
++   if (!pso) return;
++   id rt = mk_tex(MTLPixelFormatBGRA8Unorm, 64, 64, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead, NO);
++   MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
++   rp.colorAttachments[0].texture = rt;
++   rp.colorAttachments[0].loadAction = MTLLoadActionClear;
++   rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
++   rp.colorAttachments[0].storeAction = MTLStoreActionStore;
++   float c[4] = { 0.25f, 0.5f, 0.75f, 1.0f };
++   id cb = [g_queue commandBuffer];
++   id e = [cb renderCommandEncoderWithDescriptor:rp];
++   [e setRenderPipelineState:pso];
++   [e setFragmentBytes:c length:sizeof(c) atIndex:0];
++   [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
++   [e endEncoding];
++   if (!run(cb, "const push")) return;
++   uint8_t px[64 * 64 * 4];
++   [rt getBytes:px bytesPerRow:64 * 4 fromRegion:MTLRegionMake2D(0, 0, 64, 64) mipmapLevel:0];
++   expect_px("setFragmentBytes", px, 64, 64, 32, 32, 0.25f, 0.5f, 0.75f, 1.0f, 0.005f);
++}
++
++static void
++case_const_offset(void)
++{
++   id pso = render_pso_vd("mx_vs_full", "mx_fs_const1", nil, MTLPixelFormatBGRA8Unorm, 0, 0);
++   if (!pso) return;
++   id rt = mk_tex(MTLPixelFormatBGRA8Unorm, 64, 64, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead, NO);
++   float buf[24];
++   for (int i = 0; i < 24; i++) buf[i] = -100.0f;
++   buf[4] = 0.25f; buf[5] = 0.25f; buf[6] = 0.25f; buf[7] = 1.0f;    // c1 at byte 16
++   buf[8] = 0.0f;  buf[9] = 0.5f;  buf[10] = 0.0f; buf[11] = 1.0f;   // c2 at byte 32
++   id cbuf = [g_dev newBufferWithBytes:buf length:sizeof(buf) options:0];
++   float d1[4] = { 0.25f, 0.0f, 0.25f, 0.0f }, d2[4] = { 0.5f, 0.0f, 0.25f, 0.0f };
++   MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
++   rp.colorAttachments[0].texture = rt;
++   rp.colorAttachments[0].loadAction = MTLLoadActionClear;
++   rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
++   rp.colorAttachments[0].storeAction = MTLStoreActionStore;
++   id cb = [g_queue commandBuffer];
++   id e = [cb renderCommandEncoderWithDescriptor:rp];
++   [e setRenderPipelineState:pso];
++   [e setViewport:(MTLViewport){ 0, 0, 32, 64, 0, 1 }];
++   [e setFragmentBuffer:cbuf offset:16 atIndex:0];
++   [e setFragmentBytes:d1 length:sizeof(d1) atIndex:1];
++   [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
++   [e setViewport:(MTLViewport){ 32, 0, 32, 64, 0, 1 }];
++   [e setFragmentBuffer:cbuf offset:32 atIndex:0];
++   [e setFragmentBytes:d2 length:sizeof(d2) atIndex:1];
++   [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
++   [e endEncoding];
++   if (!run(cb, "const offset")) return;
++   uint8_t px[64 * 64 * 4];
++   [rt getBytes:px bytesPerRow:64 * 4 fromRegion:MTLRegionMake2D(0, 0, 64, 64) mipmapLevel:0];
++   expect_px("buffer(0) offset 16 + bytes(1) d1", px, 64, 64, 16, 32, 0.5f, 0.25f, 0.5f, 1.0f, 0.01f);
++   expect_px("buffer(0) offset 32 + bytes(1) d2", px, 64, 64, 48, 32, 0.5f, 0.5f, 0.25f, 1.0f, 0.01f);
++}
++
++// ---------------------------------------------------------------------------------------------------------------------
++// tex.*: formats, writes, samplers, mip levels, arrays, views and linear (buffer-backed) textures
++static void
++case_tex_read_rgba8(void)
++{
++   id pso = compute_pso("mx_tex_read");
++   id t = mk_tex(MTLPixelFormatRGBA8Unorm, 8, 8, MTLTextureUsageShaderRead, NO);
++   id out = [g_dev newBufferWithLength:8 * 8 * 16 options:0];
++   if (!pso || !t || !out) return;
++   uint8_t tx[8 * 8 * 4];
++   for (int y = 0; y < 8; y++) for (int x = 0; x < 8; x++) {
++      uint8_t *p = tx + (y * 8 + x) * 4;
++      p[0] = x * 30; p[1] = y * 30; p[2] = (x + y) * 12; p[3] = 255;
++   }
++   [t replaceRegion:MTLRegionMake2D(0, 0, 8, 8) mipmapLevel:0 withBytes:tx bytesPerRow:32];
++   memset([out contents], 0xff, 8 * 8 * 16);
++   id cb = [g_queue commandBuffer];
++   id e = [cb computeCommandEncoder];
++   [e setComputePipelineState:pso];
++   [e setTexture:t atIndex:0];
++   [e setBuffer:out offset:0 atIndex:0];
++   [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
++   [e endEncoding];
++   if (!run(cb, "tex.read_rgba8")) return;
++   const float *o = [out contents];
++   unsigned bad = 0;
++   for (int i = 0; i < 64; i++) {
++      for (int c = 0; c < 4; c++)
++         if (fabsf(o[i * 4 + c] - tx[i * 4 + c] / 255.0f) > 1.0f / 255.0f + 1e-4f) bad++;
++   }
++   CHECK(bad == 0, "RGBA8 read: %u of 256 floats wrong", bad);
++}
++
++static void
++case_tex_read_bgra8(void)
++{
++   id pso = compute_pso("mx_tex_read");
++   id t = mk_tex(MTLPixelFormatBGRA8Unorm, 8, 8, MTLTextureUsageShaderRead, NO);
++   id out = [g_dev newBufferWithLength:8 * 8 * 16 options:0];
++   if (!pso || !t || !out) return;
++   uint8_t tx[8 * 8 * 4];
++   for (int y = 0; y < 8; y++) for (int x = 0; x < 8; x++) {
++      uint8_t *p = tx + (y * 8 + x) * 4;
++      p[0] = 200 - x * 10; p[1] = y * 20 + 7; p[2] = x * 20 + 5; p[3] = 255;   // B G R A
++   }
++   [t replaceRegion:MTLRegionMake2D(0, 0, 8, 8) mipmapLevel:0 withBytes:tx bytesPerRow:32];
++   memset([out contents], 0xff, 8 * 8 * 16);
++   id cb = [g_queue commandBuffer];
++   id e = [cb computeCommandEncoder];
++   [e setComputePipelineState:pso];
++   [e setTexture:t atIndex:0];
++   [e setBuffer:out offset:0 atIndex:0];
++   [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
++   [e endEncoding];
++   if (!run(cb, "tex.read_bgra8")) return;
++   const float *o = [out contents];
++   unsigned bad = 0;
++   for (int i = 0; i < 64; i++) {
++      float want[4] = { tx[i * 4 + 2] / 255.0f, tx[i * 4 + 1] / 255.0f, tx[i * 4 + 0] / 255.0f, tx[i * 4 + 3] / 255.0f };
++      for (int c = 0; c < 4; c++)
++         if (fabsf(o[i * 4 + c] - want[c]) > 1.0f / 255.0f + 1e-4f) bad++;
++   }
++   CHECK(bad == 0, "BGRA8 read: %u of 256 floats wrong", bad);
++}
++
++static void
++case_tex_read_r16f(void)
++{
++   id pso = compute_pso("mx_tex_read");
++   id t = mk_tex(MTLPixelFormatR16Float, 8, 8, MTLTextureUsageShaderRead, NO);
++   id out = [g_dev newBufferWithLength:8 * 8 * 16 options:0];
++   if (!pso || !t || !out) return;
++   uint16_t tx[8 * 8];
++   for (int y = 0; y < 8; y++) for (int x = 0; x < 8; x++) tx[y * 8 + x] = half_bits(x * 0.125f);
++   [t replaceRegion:MTLRegionMake2D(0, 0, 8, 8) mipmapLevel:0 withBytes:tx bytesPerRow:16];
++   memset([out contents], 0xff, 8 * 8 * 16);
++   id cb = [g_queue commandBuffer];
++   id e = [cb computeCommandEncoder];
++   [e setComputePipelineState:pso];
++   [e setTexture:t atIndex:0];
++   [e setBuffer:out offset:0 atIndex:0];
++   [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
++   [e endEncoding];
++   if (!run(cb, "tex.read_r16f")) return;
++   const float *o = [out contents];
++   unsigned bad = 0;
++   for (int y = 0; y < 8; y++) for (int x = 0; x < 8; x++) {
++      const float *p = o + (y * 8 + x) * 4;
++      if (fabsf(p[0] - x * 0.125f) > 0.002f || p[1] != 0 || p[2] != 0 || fabsf(p[3] - 1.0f) > 1e-5f) bad++;
++   }
++   CHECK(bad == 0, "R16Float read: %u of 64 texels wrong", bad);
++}
++
++static void
++case_tex_write_rgba8(void)
++{
++   id pso = compute_pso("mx_tex_write");
++   id t = mk_tex(MTLPixelFormatRGBA8Unorm, 8, 8, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, NO);
++   if (!pso || !t) return;
++   float c[4] = { 0.25f, 0.5f, 0.75f, 1.0f };
++   id cb = [g_queue commandBuffer];
++   id e = [cb computeCommandEncoder];
++   [e setComputePipelineState:pso];
++   [e setTexture:t atIndex:0];
++   [e setBytes:c length:sizeof(c) atIndex:0];
++   [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
++   [e endEncoding];
++   if (!run(cb, "tex.write_rgba8")) return;
++   uint8_t px[8 * 8 * 4];
++   [t getBytes:px bytesPerRow:32 fromRegion:MTLRegionMake2D(0, 0, 8, 8) mipmapLevel:0];
++   unsigned bad = 0;
++   for (int i = 0; i < 64; i++) {
++      const uint8_t *p = px + i * 4;
++      if (abs((int)p[0] - 64) > 1 || abs((int)p[1] - 128) > 1 || abs((int)p[2] - 191) > 1 || p[3] != 255) bad++;
++   }
++   CHECK(bad == 0, "RGBA8 compute write: %u of 64 texels wrong", bad);
++}
++
++static void
++case_tex_sample_nearest(void)
++{
++   id pso = compute_pso("mx_tex_sample_uv");
++   id t = mk_tex(MTLPixelFormatRGBA8Unorm, 4, 4, MTLTextureUsageShaderRead, NO);
++   id smp = mk_sampler(NO, NO);
++   id out = [g_dev newBufferWithLength:6 * 16 options:0];
++   if (!pso || !t || !smp || !out) return;
++   uint8_t tx[4 * 4 * 4];
++   for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++) {
++      uint8_t *p = tx + (y * 4 + x) * 4;
++      p[0] = x * 80 + 10; p[1] = y * 80 + 10; p[2] = ((x + y) & 1) ? 200 : 40; p[3] = 255;
++   }
++   [t replaceRegion:MTLRegionMake2D(0, 0, 4, 4) mipmapLevel:0 withBytes:tx bytesPerRow:16];
++   float uvs[6 * 2] = { 0.125f, 0.125f,  0.875f, 0.125f,  0.125f, 0.875f,  0.875f, 0.875f,  0.625f, 0.625f,  0.375f, 0.375f };
++   static const int cols[6][2] = { { 0, 0 }, { 3, 0 }, { 0, 3 }, { 3, 3 }, { 2, 2 }, { 1, 1 } };
++   id cb = [g_queue commandBuffer];
++   id e = [cb computeCommandEncoder];
++   [e setComputePipelineState:pso];
++   [e setTexture:t atIndex:0];
++   [e setSamplerState:smp atIndex:0];
++   [e setBuffer:out offset:0 atIndex:0];
++   [e setBytes:uvs length:sizeof(uvs) atIndex:1];
++   [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(6, 1, 1)];
++   [e endEncoding];
++   if (!run(cb, "tex.sample_nearest")) return;
++   const float *o = [out contents];
++   for (int i = 0; i < 6; i++) {
++      int tx0 = cols[i][0], ty0 = cols[i][1];
++      char what[64];
++      snprintf(what, sizeof(what), "nearest sample %d (%d,%d)", i, tx0, ty0);
++      expect_f4(what, o + i * 4, (tx0 * 80 + 10) / 255.0f, (ty0 * 80 + 10) / 255.0f,
++                (((tx0 + ty0) & 1) ? 200 : 40) / 255.0f, 1.0f, 1.0f / 255.0f + 1e-3f);
++   }
++}
++
++static void
++case_tex_sample_linear(void)
++{
++   id pso = compute_pso("mx_tex_sample_uv");
++   id t = mk_tex(MTLPixelFormatRGBA8Unorm, 2, 1, MTLTextureUsageShaderRead, NO);
++   id smp = mk_sampler(YES, NO);
++   id out = [g_dev newBufferWithLength:3 * 16 options:0];
++   if (!pso || !t || !smp || !out) return;
++   uint8_t tx[8] = { 255, 0, 0, 255, 0, 0, 255, 255 };
++   [t replaceRegion:MTLRegionMake2D(0, 0, 2, 1) mipmapLevel:0 withBytes:tx bytesPerRow:8];
++   float uvs[3 * 2] = { 0.25f, 0.5f,  0.5f, 0.5f,  0.75f, 0.5f };
++   id cb = [g_queue commandBuffer];
++   id e = [cb computeCommandEncoder];
++   [e setComputePipelineState:pso];
++   [e setTexture:t atIndex:0];
++   [e setSamplerState:smp atIndex:0];
++   [e setBuffer:out offset:0 atIndex:0];
++   [e setBytes:uvs length:sizeof(uvs) atIndex:1];
++   [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(3, 1, 1)];
++   [e endEncoding];
++   if (!run(cb, "tex.sample_linear")) return;
++   const float *o = [out contents];
++   expect_f4("linear u=0.25 (texel 0)", o + 0, 1.0f, 0.0f, 0.0f, 1.0f, 0.01f);
++   expect_f4("linear u=0.5 (midpoint)", o + 4, 0.5f, 0.0f, 0.5f, 1.0f, 0.01f);
++   expect_f4("linear u=0.75 (texel 1)", o + 8, 0.0f, 0.0f, 1.0f, 1.0f, 0.01f);
++}
++
++static void
++fill_mip_level(id t, unsigned level, unsigned w, unsigned h, uint8_t r, uint8_t g, uint8_t b, uint8_t a)
++{
++   uint8_t *buf = malloc((size_t)w * h * 4);
++   for (unsigned i = 0; i < w * h; i++) {
++      buf[i * 4 + 0] = r; buf[i * 4 + 1] = g; buf[i * 4 + 2] = b; buf[i * 4 + 3] = a;
++   }
++   [t replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:level withBytes:buf bytesPerRow:w * 4];
++   free(buf);
++}
++
++static void
++case_tex_sample_lod(void)
++{
++   id pso = compute_pso("mx_tex_sample_lod");
++   id t = mk_tex(MTLPixelFormatRGBA8Unorm, 8, 8, MTLTextureUsageShaderRead, YES);
++   id smp = mk_sampler(NO, YES);
++   id out = [g_dev newBufferWithLength:4 * 16 options:0];
++   if (!pso || !t || !smp || !out) return;
++   CHECK([t mipmapLevelCount] == 4, "8x8 texture has 4 mip levels (got %lu)", (unsigned long)[t mipmapLevelCount]);
++   fill_mip_level(t, 0, 8, 8, 255, 0, 0, 255);
++   fill_mip_level(t, 1, 4, 4, 0, 255, 0, 255);
++   fill_mip_level(t, 2, 2, 2, 0, 0, 255, 255);
++   fill_mip_level(t, 3, 1, 1, 255, 255, 255, 255);
++   float uv[2] = { 0.5f, 0.5f };
++   id cb = [g_queue commandBuffer];
++   id e = [cb computeCommandEncoder];
++   [e setComputePipelineState:pso];
++   [e setTexture:t atIndex:0];
++   [e setSamplerState:smp atIndex:0];
++   [e setBuffer:out offset:0 atIndex:0];
++   [e setBytes:uv length:sizeof(uv) atIndex:1];
++   [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(4, 1, 1)];
++   [e endEncoding];
++   if (!run(cb, "tex.sample_lod")) return;
++   const float *o = [out contents];
++   expect_f4("sample level(0)", o + 0, 1.0f, 0.0f, 0.0f, 1.0f, 0.01f);
++   expect_f4("sample level(1)", o + 4, 0.0f, 1.0f, 0.0f, 1.0f, 0.01f);
++   expect_f4("sample level(2)", o + 8, 0.0f, 0.0f, 1.0f, 1.0f, 0.01f);
++   expect_f4("sample level(3)", o + 12, 1.0f, 1.0f, 1.0f, 1.0f, 0.01f);
++}
++
++static id
++mk_array_tex(void)
++{
++   MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:4 height:4 mipmapped:NO];
++   td.textureType = MTLTextureType2DArray;
++   td.arrayLength = 2;
++   td.usage = MTLTextureUsageShaderRead;
++   td.storageMode = MTLStorageModeShared;
++   id t = [g_dev newTextureWithDescriptor:td];
++   CHECK(t != nil, "2D array texture created");
++   if (!t) return nil;
++   uint8_t s0[4 * 4 * 4], s1[4 * 4 * 4];
++   for (int i = 0; i < 16; i++) {
++      s0[i * 4 + 0] = 64;  s0[i * 4 + 1] = 0;   s0[i * 4 + 2] = 0;   s0[i * 4 + 3] = 255;
++      s1[i * 4 + 0] = 0;   s1[i * 4 + 1] = 128; s1[i * 4 + 2] = 64;  s1[i * 4 + 3] = 255;
++   }
++   [t replaceRegion:MTLRegionMake2D(0, 0, 4, 4) mipmapLevel:0 slice:0 withBytes:s0 bytesPerRow:16 bytesPerImage:64];
++   [t replaceRegion:MTLRegionMake2D(0, 0, 4, 4) mipmapLevel:0 slice:1 withBytes:s1 bytesPerRow:16 bytesPerImage:64];
++   return t;
++}
++
++static void
++case_tex_array_read(void)
++{
++   id pso = compute_pso("mx_tex_array_read");
++   id t = mk_array_tex();
++   id out = [g_dev newBufferWithLength:4 * 4 * 16 options:0];
++   if (!pso || !t || !out) return;
++   uint32_t slice = 1;
++   id cb = [g_queue commandBuffer];
++   id e = [cb computeCommandEncoder];
++   [e setComputePipelineState:pso];
++   [e setTexture:t atIndex:0];
++   [e setBuffer:out offset:0 atIndex:0];
++   [e setBytes:&slice length:sizeof(slice) atIndex:1];
++   [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(4, 4, 1)];
++   [e endEncoding];
++   if (!run(cb, "tex.array_read")) return;
++   const float *o = [out contents];
++   for (int i = 0; i < 16; i++) {
++      char what[64];
++      snprintf(what, sizeof(what), "array read slice 1 texel %d", i);
++      expect_f4(what, o + i * 4, 0.0f, 128.0f / 255.0f, 64.0f / 255.0f, 1.0f, 1.0f / 255.0f + 1e-3f);
++   }
++}
++
++static void
++case_tex_array_sample(void)
++{
++   id pso = compute_pso("mx_tex_array_sample");
++   id t = mk_array_tex();
++   id smp = mk_sampler(NO, NO);
++   id out = [g_dev newBufferWithLength:16 options:0];
++   if (!pso || !t || !smp || !out) return;
++   float uv[2] = { 0.5f, 0.5f };
++   uint32_t slice = 1;
++   id cb = [g_queue commandBuffer];
++   id e = [cb computeCommandEncoder];
++   [e setComputePipelineState:pso];
++   [e setTexture:t atIndex:0];
++   [e setSamplerState:smp atIndex:0];
++   [e setBuffer:out offset:0 atIndex:0];
++   [e setBytes:uv length:sizeof(uv) atIndex:1];
++   [e setBytes:&slice length:sizeof(slice) atIndex:2];
++   [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
++   [e endEncoding];
++   if (!run(cb, "tex.array_sample")) return;
++   expect_f4("array sample slice 1", [out contents], 0.0f, 128.0f / 255.0f, 64.0f / 255.0f, 1.0f, 1.0f / 255.0f + 1e-3f);
++}
++
++static void
++read_tex_via_compute(id t, unsigned w, unsigned h, float *out)
++{
++   id pso = compute_pso("mx_tex_read");
++   if (!pso) return;
++   id buf = [g_dev newBufferWithLength:(NSUInteger)w * h * 16 options:0];
++   memset([buf contents], 0xff, (size_t)w * h * 16);
++   id cb = [g_queue commandBuffer];
++   id e = [cb computeCommandEncoder];
++   [e setComputePipelineState:pso];
++   [e setTexture:t atIndex:0];
++   [e setBuffer:buf offset:0 atIndex:0];
++   [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(w, h, 1)];
++   [e endEncoding];
++   if (!run(cb, "read_tex_via_compute")) return;
++   memcpy(out, [buf contents], (size_t)w * h * 16);
++}
++
++static void
++case_tex_view_swizzle(void)
++{
++   id t = mk_tex(MTLPixelFormatRGBA8Unorm, 4, 4, MTLTextureUsageShaderRead, NO);
++   if (!t) return;
++   uint8_t tx[4 * 4 * 4];
++   for (int i = 0; i < 16; i++) { tx[i * 4 + 0] = 64; tx[i * 4 + 1] = 128; tx[i * 4 + 2] = 191; tx[i * 4 + 3] = 255; }
++   [t replaceRegion:MTLRegionMake2D(0, 0, 4, 4) mipmapLevel:0 withBytes:tx bytesPerRow:16];
++   MTLTextureViewDescriptor *vd = [[MTLTextureViewDescriptor alloc] init];
++   vd.pixelFormat = MTLPixelFormatRGBA8Unorm;
++   vd.textureType = MTLTextureType2D;
++   vd.levelRange = NSMakeRange(0, 1);
++   vd.sliceRange = NSMakeRange(0, 1);
++   vd.swizzle = MTLTextureSwizzleChannelsMake(MTLTextureSwizzleBlue, MTLTextureSwizzleGreen, MTLTextureSwizzleRed, MTLTextureSwizzleAlpha);
++   id v = [t newTextureViewWithDescriptor:vd];
++   CHECK(v != nil, "swizzle texture view created");
++   if (!v) return;
++   float out[16 * 4];
++   read_tex_via_compute(v, 4, 4, out);
++   for (int i = 0; i < 16; i++) {
++      char what[64];
++      snprintf(what, sizeof(what), "swizzled view texel %d (B,G,R,A -> R,G,B,A)", i);
++      expect_f4(what, out + i * 4, 191.0f / 255.0f, 128.0f / 255.0f, 64.0f / 255.0f, 1.0f, 1.0f / 255.0f + 1e-3f);
++   }
++}
++
++static void
++case_tex_view_levels(void)
++{
++   id t = mk_tex(MTLPixelFormatRGBA8Unorm, 8, 8, MTLTextureUsageShaderRead, YES);
++   if (!t) return;
++   fill_mip_level(t, 0, 8, 8, 255, 0, 0, 255);
++   fill_mip_level(t, 1, 4, 4, 0, 255, 0, 255);
++   fill_mip_level(t, 2, 2, 2, 0, 0, 255, 255);
++   fill_mip_level(t, 3, 1, 1, 255, 255, 255, 255);
++   MTLTextureViewDescriptor *vd = [[MTLTextureViewDescriptor alloc] init];
++   vd.pixelFormat = MTLPixelFormatRGBA8Unorm;
++   vd.textureType = MTLTextureType2D;
++   vd.levelRange = NSMakeRange(2, 1);
++   vd.sliceRange = NSMakeRange(0, 1);
++   vd.swizzle = MTLTextureSwizzleChannelsDefault;
++   id v = [t newTextureViewWithDescriptor:vd];
++   CHECK(v != nil, "level-range texture view created");
++   if (!v) return;
++   CHECK([v width] == 2 && [v height] == 2, "level 2 view is 2x2 (got %lux%lu)",
++         (unsigned long)[v width], (unsigned long)[v height]);
++   CHECK([v mipmapLevelCount] == 1, "level 2 view has 1 level (got %lu)", (unsigned long)[v mipmapLevelCount]);
++   float out[4 * 4];
++   read_tex_via_compute(v, 2, 2, out);
++   for (int i = 0; i < 4; i++) {
++      char what[64];
++      snprintf(what, sizeof(what), "level-range view texel %d", i);
++      expect_f4(what, out + i * 4, 0.0f, 0.0f, 1.0f, 1.0f, 0.01f);
++   }
++}
++
++static void
++case_tex_linear_writeback(void)
++{
++   id pso_read = compute_pso("mx_tex_read"), pso_write = compute_pso("mx_tex_write");
++   id buf = [g_dev newBufferWithLength:4 * 4 * 4 options:0];
++   if (!pso_read || !pso_write || !buf) return;
++   uint8_t *b = [buf contents];
++   for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++) {
++      uint8_t *p = b + (y * 4 + x) * 4;
++      p[0] = x * 80; p[1] = y * 80; p[2] = 50; p[3] = 255;
++   }
++   MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:4 height:4 mipmapped:NO];
++   td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
++   td.storageMode = MTLStorageModeShared;
++   id t = [buf newLinearTextureWithDescriptor:td offset:0 bytesPerRow:16 bytesPerImage:64];
++   CHECK(t != nil, "linear texture over MTLBuffer created");
++   if (!t) return;
++
++   // read path: the texture shows the buffer's bytes
++   id out = [g_dev newBufferWithLength:16 * 16 options:0];
++   memset([out contents], 0xff, 16 * 16);
++   id cb = [g_queue commandBuffer];
++   id e = [cb computeCommandEncoder];
++   [e setComputePipelineState:pso_read];
++   [e setTexture:t atIndex:0];
++   [e setBuffer:out offset:0 atIndex:0];
++   [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(4, 4, 1)];
++   [e endEncoding];
++   if (!run(cb, "linear read")) return;
++   const float *o = [out contents];
++   unsigned bad = 0;
++   for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++) {
++      const float *p = o + (y * 4 + x) * 4;
++      if (fabsf(p[0] - x * 80 / 255.0f) > 1.0f / 255.0f + 1e-3f || fabsf(p[1] - y * 80 / 255.0f) > 1.0f / 255.0f + 1e-3f ||
++          fabsf(p[2] - 50 / 255.0f) > 1.0f / 255.0f + 1e-3f || p[3] != 1.0f) bad++;
++   }
++   CHECK(bad == 0, "linear read from buffer: %u of 16 texels wrong", bad);
++
++   // write path: a kernel writes the texture; the buffer gets the result back on completion
++   float c[4] = { 0.25f, 0.5f, 0.75f, 1.0f };
++   cb = [g_queue commandBuffer];
++   e = [cb computeCommandEncoder];
++   [e setComputePipelineState:pso_write];
++   [e setTexture:t atIndex:0];
++   [e setBytes:c length:sizeof(c) atIndex:0];
++   [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(4, 4, 1)];
++   [e endEncoding];
++   if (!run(cb, "linear write")) return;
++   bad = 0;
++   for (int i = 0; i < 16; i++) {
++      const uint8_t *p = b + i * 4;
++      if (abs((int)p[0] - 64) > 1 || abs((int)p[1] - 128) > 1 || abs((int)p[2] - 191) > 1 || p[3] != 255) bad++;
++   }
++   CHECK(bad == 0, "linear write-back into MTLBuffer: %u of 16 texels wrong", bad);
++}
++
++// ---------------------------------------------------------------------------------------------------------------------
++// pass.*: render passes (inline/explicit samplers on alternating pipelines, MRT, depth, clear/load, viewport/scissor, blend, fbfetch)
++static id
++uniform_tex(uint8_t r, uint8_t g, uint8_t b, uint8_t a)
++{
++   id t = mk_tex(MTLPixelFormatRGBA8Unorm, 2, 2, MTLTextureUsageShaderRead, NO);
++   if (!t) return nil;
++   uint8_t tx[2 * 2 * 4];
++   for (int i = 0; i < 4; i++) { tx[i * 4 + 0] = r; tx[i * 4 + 1] = g; tx[i * 4 + 2] = b; tx[i * 4 + 3] = a; }
++   [t replaceRegion:MTLRegionMake2D(0, 0, 2, 2) mipmapLevel:0 withBytes:tx bytesPerRow:8];
++   return t;
++}
++
++static void
++case_pass_tex_inline(void)
++{
++   id pso0 = render_pso_vd("mx_vs_full", "mx_fs_inline0", nil, MTLPixelFormatBGRA8Unorm, 0, 0);
++   id pso3 = render_pso_vd("mx_vs_full", "mx_fs_inline3", nil, MTLPixelFormatBGRA8Unorm, 0, 0);
++   id t0 = uniform_tex(128, 0, 0, 255), t3 = uniform_tex(0, 128, 0, 255);
++   if (!pso0 || !pso3 || !t0 || !t3) return;
++   id rt = mk_tex(MTLPixelFormatBGRA8Unorm, 64, 64, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead, NO);
++   MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
++   rp.colorAttachments[0].texture = rt;
++   rp.colorAttachments[0].loadAction = MTLLoadActionClear;
++   rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
++   rp.colorAttachments[0].storeAction = MTLStoreActionStore;
++   float tint[4] = { 1, 1, 1, 1 };
++   id cb = [g_queue commandBuffer];
++   id e = [cb renderCommandEncoderWithDescriptor:rp];
++   [e setRenderPipelineState:pso0];
++   [e setViewport:(MTLViewport){ 0, 0, 32, 64, 0, 1 }];
++   [e setFragmentTexture:t0 atIndex:0];
++   [e setFragmentBytes:tint length:sizeof(tint) atIndex:0];
++   [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
++   [e setRenderPipelineState:pso3];
++   [e setViewport:(MTLViewport){ 32, 0, 32, 64, 0, 1 }];
++   [e setFragmentTexture:t3 atIndex:3];
++   [e setFragmentBytes:tint length:sizeof(tint) atIndex:0];
++   [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
++   [e endEncoding];
++   if (!run(cb, "pass.tex_inline")) return;
++   uint8_t px[64 * 64 * 4];
++   [rt getBytes:px bytesPerRow:64 * 4 fromRegion:MTLRegionMake2D(0, 0, 64, 64) mipmapLevel:0];
++   expect_px("inline sampler slot 0, texture 0", px, 64, 64, 16, 32, 128 / 255.0f, 0, 0, 1.0f, 0.01f);
++   expect_px("inline sampler slot 3, texture 3", px, 64, 64, 48, 32, 0, 128 / 255.0f, 0, 1.0f, 0.01f);
++}
++
++static void
++case_pass_tex_explicit(void)
++{
++   id pso0 = render_pso_vd("mx_vs_full", "mx_fs_tex0", nil, MTLPixelFormatBGRA8Unorm, 0, 0);
++   id pso3 = render_pso_vd("mx_vs_full", "mx_fs_tex3", nil, MTLPixelFormatBGRA8Unorm, 0, 0);
++   id t0 = uniform_tex(128, 0, 0, 255), t3 = uniform_tex(0, 128, 0, 255);
++   id smp = mk_sampler(NO, NO);
++   if (!pso0 || !pso3 || !t0 || !t3 || !smp) return;
++   id rt = mk_tex(MTLPixelFormatBGRA8Unorm, 64, 64, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead, NO);
++   MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
++   rp.colorAttachments[0].texture = rt;
++   rp.colorAttachments[0].loadAction = MTLLoadActionClear;
++   rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
++   rp.colorAttachments[0].storeAction = MTLStoreActionStore;
++   float tint0[4] = { 0.5f, 0.5f, 0.5f, 1 }, tint3[4] = { 1, 1, 1, 1 };
++   id cb = [g_queue commandBuffer];
++   id e = [cb renderCommandEncoderWithDescriptor:rp];
++   [e setRenderPipelineState:pso0];
++   [e setViewport:(MTLViewport){ 0, 0, 32, 64, 0, 1 }];
++   [e setFragmentTexture:t0 atIndex:0];
++   [e setFragmentSamplerState:smp atIndex:0];
++   [e setFragmentBytes:tint0 length:sizeof(tint0) atIndex:0];
++   [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
++   [e setRenderPipelineState:pso3];
++   [e setViewport:(MTLViewport){ 32, 0, 32, 64, 0, 1 }];
++   [e setFragmentTexture:t3 atIndex:3];
++   [e setFragmentSamplerState:smp atIndex:1];
++   [e setFragmentBytes:tint3 length:sizeof(tint3) atIndex:0];
++   [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
++   [e endEncoding];
++   if (!run(cb, "pass.tex_explicit")) return;
++   uint8_t px[64 * 64 * 4];
++   [rt getBytes:px bytesPerRow:64 * 4 fromRegion:MTLRegionMake2D(0, 0, 64, 64) mipmapLevel:0];
++   expect_px("explicit sampler/tex 0, tint 0.5", px, 64, 64, 16, 32, 64 / 255.0f, 0, 0, 1.0f, 0.01f);
++   expect_px("explicit sampler 1/tex 3", px, 64, 64, 48, 32, 0, 128 / 255.0f, 0, 1.0f, 0.01f);
++}
++
++static void
++case_pass_mrt(void)
++{
++   id pso = render_pso_vd("mx_vs_color", "mx_fs_two", color_vd(), MTLPixelFormatBGRA8Unorm, MTLPixelFormatBGRA8Unorm, 0);
++   id vb = fs_quad_vb(0.25f, 0.5f, 0.75f, 1.0f);
++   if (!pso || !vb) return;
++   id rt0 = mk_tex(MTLPixelFormatBGRA8Unorm, 64, 64, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead, NO);
++   id rt1 = mk_tex(MTLPixelFormatBGRA8Unorm, 64, 64, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead, NO);
++   MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
++   rp.colorAttachments[0].texture = rt0;
++   rp.colorAttachments[0].loadAction = MTLLoadActionClear;
++   rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 1, 0, 1);
++   rp.colorAttachments[0].storeAction = MTLStoreActionStore;
++   rp.colorAttachments[1].texture = rt1;
++   rp.colorAttachments[1].loadAction = MTLLoadActionClear;
++   rp.colorAttachments[1].clearColor = MTLClearColorMake(0, 1, 0, 1);
++   rp.colorAttachments[1].storeAction = MTLStoreActionStore;
++   id cb = [g_queue commandBuffer];
++   id e = [cb renderCommandEncoderWithDescriptor:rp];
++   [e setRenderPipelineState:pso];
++   [e setVertexBuffer:vb offset:0 atIndex:0];
++   [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
++   [e endEncoding];
++   if (!run(cb, "pass.mrt")) return;
++   uint8_t px0[64 * 64 * 4], px1[64 * 64 * 4];
++   [rt0 getBytes:px0 bytesPerRow:64 * 4 fromRegion:MTLRegionMake2D(0, 0, 64, 64) mipmapLevel:0];
++   [rt1 getBytes:px1 bytesPerRow:64 * 4 fromRegion:MTLRegionMake2D(0, 0, 64, 64) mipmapLevel:0];
++   expect_px("attachment 0", px0, 64, 64, 32, 32, 0.25f, 0.5f, 0.75f, 1.0f, 0.005f);
++   expect_px("attachment 1 (bgra)", px1, 64, 64, 32, 32, 0.75f, 0.5f, 0.25f, 1.0f, 0.005f);
++}
++
++static void
++case_pass_depth(void)
++{
++   id pso = render_pso_vd("mx_vs_color", "mx_fs_color", color_vd(), MTLPixelFormatBGRA8Unorm, 0, MTLPixelFormatDepth32Float);
++   MTLDepthStencilDescriptor *dd = [[MTLDepthStencilDescriptor alloc] init];
++   dd.depthCompareFunction = MTLCompareFunctionLess;
++   dd.depthWriteEnabled = YES;
++   id dss = [g_dev newDepthStencilStateWithDescriptor:dd];
++   id vb_near = quad_vb_depth(-1, -1, 0, 1, 0.25f, 1, 0, 0, 1);
++   id vb_far = quad_vb_depth(-1, -1, 1, 1, 0.75f, 0, 1, 0, 1);
++   if (!pso || !dss || !vb_near || !vb_far) return;
++   id rt = mk_tex(MTLPixelFormatBGRA8Unorm, 64, 64, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead, NO);
++   id dt = mk_tex(MTLPixelFormatDepth32Float, 64, 64, MTLTextureUsageRenderTarget, NO);
++   MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
++   rp.colorAttachments[0].texture = rt;
++   rp.colorAttachments[0].loadAction = MTLLoadActionClear;
++   rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
++   rp.colorAttachments[0].storeAction = MTLStoreActionStore;
++   rp.depthAttachment.texture = dt;
++   rp.depthAttachment.loadAction = MTLLoadActionClear;
++   rp.depthAttachment.clearDepth = 1.0;
++   rp.depthAttachment.storeAction = MTLStoreActionStore;
++   id cb = [g_queue commandBuffer];
++   id e = [cb renderCommandEncoderWithDescriptor:rp];
++   [e setRenderPipelineState:pso];
++   [e setDepthStencilState:dss];
++   [e setVertexBuffer:vb_near offset:0 atIndex:0];
++   [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];   // z=0.25 over the left half
++   [e setVertexBuffer:vb_far offset:0 atIndex:0];
++   [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];   // z=0.75 full target
++   [e endEncoding];
++   if (!run(cb, "pass.depth")) return;
++   uint8_t px[64 * 64 * 4];
++   [rt getBytes:px bytesPerRow:64 * 4 fromRegion:MTLRegionMake2D(0, 0, 64, 64) mipmapLevel:0];
++   expect_px("near (z=0.25) wins on the left half", px, 64, 64, 16, 32, 1, 0, 0, 1, 0.01f);
++   expect_px("far (z=0.75) fills the uncovered right half", px, 64, 64, 48, 32, 0, 1, 0, 1, 0.01f);
++}
++
++static void
++case_pass_clear_load(void)
++{
++   id pso = render_pso_vd("mx_vs_color", "mx_fs_color", color_vd(), MTLPixelFormatBGRA8Unorm, 0, 0);
++   id vb = fs_quad_vb(0, 1, 0, 1);
++   if (!pso || !vb) return;
++   id rt = mk_tex(MTLPixelFormatBGRA8Unorm, 64, 64, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead, NO);
++
++   MTLRenderPassDescriptor *rp1 = [MTLRenderPassDescriptor renderPassDescriptor];
++   rp1.colorAttachments[0].texture = rt;
++   rp1.colorAttachments[0].loadAction = MTLLoadActionClear;
++   rp1.colorAttachments[0].clearColor = MTLClearColorMake(0.25, 0, 0, 1);
++   rp1.colorAttachments[0].storeAction = MTLStoreActionStore;
++   id cb1 = [g_queue commandBuffer];
++   id e1 = [cb1 renderCommandEncoderWithDescriptor:rp1];
++   [e1 endEncoding];
++   if (!run(cb1, "pass.clear_load clear")) return;
++
++   MTLRenderPassDescriptor *rp2 = [MTLRenderPassDescriptor renderPassDescriptor];
++   rp2.colorAttachments[0].texture = rt;
++   rp2.colorAttachments[0].loadAction = MTLLoadActionLoad;
++   rp2.colorAttachments[0].storeAction = MTLStoreActionStore;
++   id cb2 = [g_queue commandBuffer];
++   id e2 = [cb2 renderCommandEncoderWithDescriptor:rp2];
++   [e2 setRenderPipelineState:pso];
++   [e2 setViewport:(MTLViewport){ 0, 0, 32, 64, 0, 1 }];
++   [e2 setVertexBuffer:vb offset:0 atIndex:0];
++   [e2 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
++   [e2 endEncoding];
++   if (!run(cb2, "pass.clear_load load+draw")) return;
++   uint8_t px[64 * 64 * 4];
++   [rt getBytes:px bytesPerRow:64 * 4 fromRegion:MTLRegionMake2D(0, 0, 64, 64) mipmapLevel:0];
++   expect_px("drawn left half after load", px, 64, 64, 16, 32, 0, 1, 0, 1, 0.01f);
++   expect_px("loaded clear colour on the right", px, 64, 64, 48, 32, 0.25f, 0, 0, 1, 0.01f);
++}
++
++static void
++case_pass_viewport_scissor(void)
++{
++   id pso = render_pso_vd("mx_vs_color", "mx_fs_color", color_vd(), MTLPixelFormatBGRA8Unorm, 0, 0);
++   id vb_red = fs_quad_vb(1, 0, 0, 1), vb_green = fs_quad_vb(0, 1, 0, 1);
++   if (!pso || !vb_red || !vb_green) return;
++   id rt = mk_tex(MTLPixelFormatBGRA8Unorm, 64, 64, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead, NO);
++   MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
++   rp.colorAttachments[0].texture = rt;
++   rp.colorAttachments[0].loadAction = MTLLoadActionClear;
++   rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 1, 1);
++   rp.colorAttachments[0].storeAction = MTLStoreActionStore;
++   id cb = [g_queue commandBuffer];
++   id e = [cb renderCommandEncoderWithDescriptor:rp];
++   [e setRenderPipelineState:pso];
++   [e setViewport:(MTLViewport){ 0, 0, 32, 64, 0, 1 }];
++   [e setVertexBuffer:vb_red offset:0 atIndex:0];
++   [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
++   [e setViewport:(MTLViewport){ 0, 0, 64, 64, 0, 1 }];
++   [e setScissorRect:(MTLScissorRect){ 48, 0, 16, 64 }];
++   [e setVertexBuffer:vb_green offset:0 atIndex:0];
++   [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
++   [e endEncoding];
++   if (!run(cb, "pass.viewport_scissor")) return;
++   uint8_t px[64 * 64 * 4];
++   [rt getBytes:px bytesPerRow:64 * 4 fromRegion:MTLRegionMake2D(0, 0, 64, 64) mipmapLevel:0];
++   expect_px("viewport 0..32 drew the left half", px, 64, 64, 8, 32, 1, 0, 0, 1, 0.01f);
++   expect_px("left half kept", px, 64, 64, 24, 32, 1, 0, 0, 1, 0.01f);
++   expect_px("neither draw covered 32..48 (clear blue)", px, 64, 64, 40, 32, 0, 0, 1, 1, 0.01f);
++   expect_px("scissor 48..64 limited the green draw", px, 64, 64, 56, 32, 0, 1, 0, 1, 0.01f);
++}
++
++static void
++case_pass_blend(void)
++{
++   MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor alloc] init];
++   pd.vertexFunction = [g_lib newFunctionWithName:@"mx_vs_color"];
++   pd.fragmentFunction = [g_lib newFunctionWithName:@"mx_fs_color"];
++   pd.vertexDescriptor = color_vd();
++   pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
++   pd.colorAttachments[0].blendingEnabled = YES;
++   pd.colorAttachments[0].rgbBlendOperation = MTLBlendOperationAdd;
++   pd.colorAttachments[0].alphaBlendOperation = MTLBlendOperationAdd;
++   pd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
++   pd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
++   pd.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
++   pd.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
++   NSError *e = nil;
++   id pso = [g_dev newRenderPipelineStateWithDescriptor:pd error:&e];
++   if (!pso) printf("  blend pipeline: %s\n", e ? [[e localizedDescription] UTF8String] : "?");
++   CHECK(pso != nil, "blend pipeline created");
++   id vb = fs_quad_vb(1, 0, 0, 0.5f);
++   if (!pso || !vb) return;
++   id rt = mk_tex(MTLPixelFormatBGRA8Unorm, 64, 64, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead, NO);
++   MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
++   rp.colorAttachments[0].texture = rt;
++   rp.colorAttachments[0].loadAction = MTLLoadActionClear;
++   rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 1, 1);
++   rp.colorAttachments[0].storeAction = MTLStoreActionStore;
++   id cb = [g_queue commandBuffer];
++   id enc = [cb renderCommandEncoderWithDescriptor:rp];
++   [enc setRenderPipelineState:pso];
++   [enc setVertexBuffer:vb offset:0 atIndex:0];
++   [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
++   [enc endEncoding];
++   if (!run(cb, "pass.blend")) return;
++   uint8_t px[64 * 64 * 4];
++   [rt getBytes:px bytesPerRow:64 * 4 fromRegion:MTLRegionMake2D(0, 0, 64, 64) mipmapLevel:0];
++   expect_px("source-alpha blend over blue", px, 64, 64, 32, 32, 0.5f, 0.0f, 0.5f, 1.0f, 0.01f);
++}
++
++static void
++case_pass_fbfetch(void)
++{
++   id pso = render_pso_vd("mx_vs_color", "mx_fs_fetch", color_vd(), MTLPixelFormatBGRA8Unorm, 0, 0);
++   id vb = fs_quad_vb(0.25f, 0.25f, 0.0f, 0.0f);
++   if (!pso || !vb) return;
++   id rt = mk_tex(MTLPixelFormatBGRA8Unorm, 64, 64, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead, NO);
++   MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
++   rp.colorAttachments[0].texture = rt;
++   rp.colorAttachments[0].loadAction = MTLLoadActionClear;
++   rp.colorAttachments[0].clearColor = MTLClearColorMake(0.25, 0.5, 0.75, 1.0);
++   rp.colorAttachments[0].storeAction = MTLStoreActionStore;
++   id cb = [g_queue commandBuffer];
++   id e = [cb renderCommandEncoderWithDescriptor:rp];
++   [e setRenderPipelineState:pso];
++   [e setVertexBuffer:vb offset:0 atIndex:0];
++   [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
++   [e endEncoding];
++   if (!run(cb, "pass.fbfetch")) return;
++   uint8_t px[64 * 64 * 4];
++   [rt getBytes:px bytesPerRow:64 * 4 fromRegion:MTLRegionMake2D(0, 0, 64, 64) mipmapLevel:0];
++   expect_px("framebuffer fetch prev + color", px, 64, 64, 32, 32, 0.5f, 0.75f, 0.75f, 1.0f, 0.01f);
++}
++
++// ---------------------------------------------------------------------------------------------------------------------
++// compute.*: threadgroup memory (dynamic and static), dispatchThreads, setBytes
++static void
++case_compute_tg_dynamic(void)
++{
++   id pso = compute_pso("mx_tg_sum_dynamic");
++   uint32_t in[128], out[2] = { 0xdeadbeefu, 0xdeadbeefu };
++   for (uint32_t i = 0; i < 128; i++) in[i] = i + 1;
++   id bi = [g_dev newBufferWithBytes:in length:sizeof(in) options:0];
++   id bo = [g_dev newBufferWithBytes:out length:sizeof(out) options:0];
++   if (!pso || !bi || !bo) return;
++   id cb = [g_queue commandBuffer];
++   id e = [cb computeCommandEncoder];
++   [e setComputePipelineState:pso];
++   [e setBuffer:bi offset:0 atIndex:0];
++   [e setBuffer:bo offset:0 atIndex:1];
++   [e setThreadgroupMemoryLength:64 * 4 atIndex:0];
++   [e dispatchThreadgroups:MTLSizeMake(2, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
++   [e endEncoding];
++   if (!run(cb, "compute.tg_dynamic")) return;
++   const uint32_t *o = [bo contents];
++   CHECK(o[0] == 2080, "dynamic threadgroup sum group 0 = %u (want 2080)", o[0]);
++   CHECK(o[1] == 6176, "dynamic threadgroup sum group 1 = %u (want 6176)", o[1]);
++}
++
++static void
++case_compute_tg_static(void)
++{
++   id pso = compute_pso("mx_tg_sum_static");
++   uint32_t in[128], out[2] = { 0xdeadbeefu, 0xdeadbeefu };
++   for (uint32_t i = 0; i < 128; i++) in[i] = i + 1;
++   id bi = [g_dev newBufferWithBytes:in length:sizeof(in) options:0];
++   id bo = [g_dev newBufferWithBytes:out length:sizeof(out) options:0];
++   if (!pso || !bi || !bo) return;
++   id cb = [g_queue commandBuffer];
++   id e = [cb computeCommandEncoder];
++   [e setComputePipelineState:pso];
++   [e setBuffer:bi offset:0 atIndex:0];
++   [e setBuffer:bo offset:0 atIndex:1];
++   [e dispatchThreadgroups:MTLSizeMake(2, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
++   [e endEncoding];
++   if (!run(cb, "compute.tg_static")) return;
++   const uint32_t *o = [bo contents];
++   CHECK(o[0] == 2080, "static threadgroup sum group 0 = %u (want 2080)", o[0]);
++   CHECK(o[1] == 6176, "static threadgroup sum group 1 = %u (want 6176)", o[1]);
++}
++
++static void
++case_compute_dispatch_threads(void)
++{
++   id pso = compute_pso("mx_add");
++   float a[100], b[100], out[128];
++   for (int i = 0; i < 100; i++) { a[i] = i; b[i] = 100 + i; }
++   for (int i = 0; i < 128; i++) out[i] = -1.0f;
++   id ba = [g_dev newBufferWithBytes:a length:sizeof(a) options:0];
++   id bb = [g_dev newBufferWithBytes:b length:sizeof(b) options:0];
++   id bo = [g_dev newBufferWithBytes:out length:sizeof(out) options:0];
++   if (!pso || !ba || !bb || !bo) return;
++   uint32_t n = 100;
++   id cb = [g_queue commandBuffer];
++   id e = [cb computeCommandEncoder];
++   [e setComputePipelineState:pso];
++   [e setBuffer:ba offset:0 atIndex:0];
++   [e setBuffer:bb offset:0 atIndex:1];
++   [e setBuffer:bo offset:0 atIndex:2];
++   [e setBytes:&n length:sizeof(n) atIndex:3];
++   [e dispatchThreads:MTLSizeMake(100, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
++   [e endEncoding];
++   if (!run(cb, "compute.dispatch_threads")) return;
++   const float *o = [bo contents];
++   unsigned bad = 0, guarded = 0;
++   for (int i = 0; i < 100; i++)
++      if (fabsf(o[i] - (100 + 2 * i)) > 1e-4f) bad++;
++   for (int i = 100; i < 128; i++)
++      if (o[i] == -1.0f) guarded++;
++   CHECK(bad == 0, "dispatchThreads add: %u of 100 results wrong", bad);
++   CHECK(guarded == 28, "tail threads guarded by gid < n: %u of 28 untouched", guarded);
++}
++
++static void
++case_compute_bytes(void)
++{
++   id pso = compute_pso("mx_scale");
++   float in[8], out[8];
++   for (int i = 0; i < 8; i++) { in[i] = i + 1; out[i] = -1; }
++   id bi = [g_dev newBufferWithBytes:in length:sizeof(in) options:0];
++   id bo = [g_dev newBufferWithBytes:out length:sizeof(out) options:0];
++   if (!pso || !bi || !bo) return;
++   float s = 2.5f;
++   id cb = [g_queue commandBuffer];
++   id e = [cb computeCommandEncoder];
++   [e setComputePipelineState:pso];
++   [e setBuffer:bi offset:0 atIndex:0];
++   [e setBuffer:bo offset:0 atIndex:1];
++   [e setBytes:&s length:sizeof(s) atIndex:2];
++   [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(8, 1, 1)];
++   [e endEncoding];
++   if (!run(cb, "compute.bytes")) return;
++   const float *o = [bo contents];
++   unsigned bad = 0;
++   for (int i = 0; i < 8; i++)
++      if (fabsf(o[i] - (i + 1) * 2.5f) > 1e-4f) bad++;
++   CHECK(bad == 0, "setBytes scale kernel: %u of 8 results wrong", bad);
++}
++
++// ---------------------------------------------------------------------------------------------------------------------
++// blit.*: buffer<->texture copies, fill/copy, mipmap generation
++static void
++case_blit_buffer_texture(void)
++{
++   uint8_t src[8 * 4 * 4];
++   for (int y = 0; y < 4; y++) for (int x = 0; x < 8; x++) {
++      uint8_t *p = src + (y * 8 + x) * 4;
++      p[0] = x * 30; p[1] = y * 60; p[2] = 100; p[3] = 255;
++   }
++   id buf = [g_dev newBufferWithBytes:src length:sizeof(src) options:0];
++   id t = mk_tex(MTLPixelFormatRGBA8Unorm, 8, 4, MTLTextureUsageShaderRead, NO);
++   if (!buf || !t) return;
++   id cb = [g_queue commandBuffer];
++   id b = [cb blitCommandEncoder];
++   [b copyFromBuffer:buf sourceOffset:0 sourceBytesPerRow:32 sourceBytesPerImage:0 sourceSize:MTLSizeMake(8, 4, 1)
++           toTexture:t destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
++   [b endEncoding];
++   if (!run(cb, "blit.buffer_texture")) return;
++   uint8_t px[8 * 4 * 4];
++   memset(px, 0xaa, sizeof(px));
++   [t getBytes:px bytesPerRow:32 fromRegion:MTLRegionMake2D(0, 0, 8, 4) mipmapLevel:0];
++   unsigned bad = 0;
++   for (int i = 0; i < 8 * 4 * 4; i++) if (px[i] != src[i]) bad++;
++   CHECK(bad == 0, "buffer->texture copy: %u of %u bytes wrong", bad, (unsigned)sizeof(src));
++   printf("  %u of %u bytes copied\n", (unsigned)sizeof(src) - bad, (unsigned)sizeof(src));
++}
++
++static void
++case_blit_texture_buffer(void)
++{
++   uint8_t src[8 * 4 * 4];
++   for (int y = 0; y < 4; y++) for (int x = 0; x < 8; x++) {
++      uint8_t *p = src + (y * 8 + x) * 4;
++      p[0] = 10 + x * 20; p[1] = 20 + y * 40; p[2] = 30; p[3] = 255;
++   }
++   id t = mk_tex(MTLPixelFormatRGBA8Unorm, 8, 4, MTLTextureUsageShaderRead, NO);
++   id buf = [g_dev newBufferWithLength:16 + sizeof(src) + 16 options:0];
++   if (!t || !buf) return;
++   [t replaceRegion:MTLRegionMake2D(0, 0, 8, 4) mipmapLevel:0 withBytes:src bytesPerRow:32];
++   memset([buf contents], 0xee, 16 + sizeof(src) + 16);
++   id cb = [g_queue commandBuffer];
++   id b = [cb blitCommandEncoder];
++   [b copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(8, 4, 1)
++              toBuffer:buf destinationOffset:16 destinationBytesPerRow:32 destinationBytesPerImage:0];
++   [b endEncoding];
++   if (!run(cb, "blit.texture_buffer")) return;
++   const uint8_t *p = (const uint8_t *)[buf contents];
++   unsigned bad = 0;
++   for (int i = 0; i < 16; i++) if (p[i] != 0xee) bad++;
++   for (size_t i = 0; i < sizeof(src); i++) if (p[16 + i] != src[i]) bad++;
++   for (int i = 0; i < 16; i++) if (p[16 + sizeof(src) + i] != 0xee) bad++;
++   CHECK(bad == 0, "texture->buffer copy: %u bytes wrong or overwritten outside the range", bad);
++}
++
++static void
++case_blit_fill_copy(void)
++{
++   id src = [g_dev newBufferWithLength:128 options:0];
++   id dst = [g_dev newBufferWithLength:128 options:0];
++   if (!src || !dst) return;
++   memset([src contents], 0x11, 128);
++   memset([dst contents], 0x22, 128);
++   id cb = [g_queue commandBuffer];
++   id b = [cb blitCommandEncoder];
++   [b fillBuffer:src range:NSMakeRange(8, 32) value:0xab];
++   [b copyFromBuffer:src sourceOffset:8 toBuffer:dst destinationOffset:4 size:32];
++   [b endEncoding];
++   if (!run(cb, "blit.fill_copy")) return;
++   const uint8_t *s = [src contents], *d = [dst contents];
++   unsigned bad = 0;
++   for (int i = 0; i < 128; i++) {
++      uint8_t ws = (i >= 8 && i < 40) ? 0xab : 0x11;
++      uint8_t wd = (i >= 4 && i < 36) ? 0xab : 0x22;
++      if (s[i] != ws) bad++;
++      if (d[i] != wd) bad++;
++   }
++   CHECK(bad == 0, "fillBuffer + copyFromBuffer: %u bytes wrong", bad);
++   printf("  fill and copy matched on 256 bytes\n");
++}
++
++static void
++case_blit_mips(void)
++{
++   id t = mk_tex(MTLPixelFormatRGBA8Unorm, 16, 16, MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget, YES);
++   if (!t) return;
++   fill_mip_level(t, 0, 16, 16, 64, 128, 192, 255);
++   id cb = [g_queue commandBuffer];
++   id b = [cb blitCommandEncoder];
++   [b generateMipmapsForTexture:t];
++   [b endEncoding];
++   if (!run(cb, "blit.mips")) return;
++   unsigned bad = 0;
++   for (unsigned lv = 1; lv <= 3; lv++) {
++      unsigned w = 16 >> lv, h = 16 >> lv;
++      uint8_t px[8 * 8 * 4];
++      memset(px, 0, sizeof(px));
++      [t getBytes:px bytesPerRow:w * 4 fromRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:lv];
++      for (unsigned y = 0; y < h; y++) for (unsigned x = 0; x < w; x++) {
++         const uint8_t *p = px + (y * w + x) * 4;
++         if (abs((int)p[0] - 64) > 1 || abs((int)p[1] - 128) > 1 || abs((int)p[2] - 192) > 1 || p[3] != 255) bad++;
++      }
++   }
++   CHECK(bad == 0, "generateMipmapsForTexture levels 1..3: %u texels wrong", bad);
++}
++
++// ---------------------------------------------------------------------------------------------------------------------
++// xpass.*: render target sampled as a texture; ordering across command buffers
++static void
++case_xpass_render_sample(void)
++{
++   id pso_render = render_pso_vd("mx_vs_color", "mx_fs_color", color_vd(), MTLPixelFormatRGBA8Unorm, 0, 0);
++   id pso_sample = render_pso_vd("mx_vs_full", "mx_fs_tex0", nil, MTLPixelFormatBGRA8Unorm, 0, 0);
++   id vb = fs_quad_vb(0.25f, 0.5f, 0.75f, 1.0f);
++   id smp = mk_sampler(NO, NO);
++   if (!pso_render || !pso_sample || !vb || !smp) return;
++   id mid = mk_tex(MTLPixelFormatRGBA8Unorm, 8, 8, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead, NO);
++   id out = mk_tex(MTLPixelFormatBGRA8Unorm, 16, 16, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead, NO);
++
++   MTLRenderPassDescriptor *rp1 = [MTLRenderPassDescriptor renderPassDescriptor];
++   rp1.colorAttachments[0].texture = mid;
++   rp1.colorAttachments[0].loadAction = MTLLoadActionClear;
++   rp1.colorAttachments[0].clearColor = MTLClearColorMake(1, 0, 1, 1);   // magenta clear: the draw must replace it
++   rp1.colorAttachments[0].storeAction = MTLStoreActionStore;
++   id cb1 = [g_queue commandBuffer];
++   id e1 = [cb1 renderCommandEncoderWithDescriptor:rp1];
++   [e1 setRenderPipelineState:pso_render];
++   [e1 setVertexBuffer:vb offset:0 atIndex:0];
++   [e1 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
++   [e1 endEncoding];
++   if (!run(cb1, "xpass.render_sample render")) return;
++
++   float tint[4] = { 1, 1, 1, 1 };
++   MTLRenderPassDescriptor *rp2 = [MTLRenderPassDescriptor renderPassDescriptor];
++   rp2.colorAttachments[0].texture = out;
++   rp2.colorAttachments[0].loadAction = MTLLoadActionClear;
++   rp2.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
++   rp2.colorAttachments[0].storeAction = MTLStoreActionStore;
++   id cb2 = [g_queue commandBuffer];
++   id e2 = [cb2 renderCommandEncoderWithDescriptor:rp2];
++   [e2 setRenderPipelineState:pso_sample];
++   [e2 setFragmentTexture:mid atIndex:0];
++   [e2 setFragmentSamplerState:smp atIndex:0];
++   [e2 setFragmentBytes:tint length:sizeof(tint) atIndex:0];
++   [e2 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
++   [e2 endEncoding];
++   if (!run(cb2, "xpass.render_sample sample")) return;
++   uint8_t px[16 * 16 * 4];
++   [out getBytes:px bytesPerRow:16 * 4 fromRegion:MTLRegionMake2D(0, 0, 16, 16) mipmapLevel:0];
++   expect_px("render target sampled as a texture", px, 16, 16, 8, 8, 0.25f, 0.5f, 0.75f, 1.0f, 0.01f);
++   expect_px("render target sampled, corner", px, 16, 16, 1, 1, 0.25f, 0.5f, 0.75f, 1.0f, 0.01f);
++}
++
++static void
++case_xpass_order(void)
++{
++   id pso_add = compute_pso("mx_add"), pso_scale = compute_pso("mx_scale");
++   float a[8], b[8], mid[8], out[8];
++   for (int i = 0; i < 8; i++) { a[i] = i; b[i] = 2 * i; mid[i] = -1; out[i] = -1; }
++   id ba = [g_dev newBufferWithBytes:a length:sizeof(a) options:0];
++   id bb = [g_dev newBufferWithBytes:b length:sizeof(b) options:0];
++   id bm = [g_dev newBufferWithBytes:mid length:sizeof(mid) options:0];
++   id bo = [g_dev newBufferWithBytes:out length:sizeof(out) options:0];
++   if (!pso_add || !pso_scale || !ba || !bb || !bm || !bo) return;
++   uint32_t n = 8;
++   float s = 0.5f;
++   id cb1 = [g_queue commandBuffer];
++   id e1 = [cb1 computeCommandEncoder];
++   [e1 setComputePipelineState:pso_add];
++   [e1 setBuffer:ba offset:0 atIndex:0];
++   [e1 setBuffer:bb offset:0 atIndex:1];
++   [e1 setBuffer:bm offset:0 atIndex:2];
++   [e1 setBytes:&n length:sizeof(n) atIndex:3];
++   [e1 dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(8, 1, 1)];
++   [e1 endEncoding];
++   [cb1 commit];   // first command buffer submitted; the second reads what it writes
++
++   id cb2 = [g_queue commandBuffer];
++   id e2 = [cb2 computeCommandEncoder];
++   [e2 setComputePipelineState:pso_scale];
++   [e2 setBuffer:bm offset:0 atIndex:0];
++   [e2 setBuffer:bo offset:0 atIndex:1];
++   [e2 setBytes:&s length:sizeof(s) atIndex:2];
++   [e2 dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(8, 1, 1)];
++   [e2 endEncoding];
++   [cb2 commit];
++   [cb2 waitUntilCompleted];
++   BOOL ok2 = [cb2 status] == MTLCommandBufferStatusCompleted;
++   CHECK(ok2, "second command buffer completed");
++   const float *o = [bo contents];
++   unsigned bad = 0;
++   for (int i = 0; i < 8; i++)
++      if (fabsf(o[i] - (a[i] + b[i]) * 0.5f) > 1e-4f) bad++;
++   CHECK(bad == 0, "command buffer ordering: %u of 8 results wrong (got %.2f want 0.00)", bad, o[0]);
++}
++
++// ---------------------------------------------------------------------------------------------------------------------
++struct mcase { const char *name; void (*fn)(void); };
++static const struct mcase g_cases[] = {
++   { "attr.layout", case_attr_layout },
++   { "attr.offset", case_attr_offset },
++   { "stream.buffers", case_stream_buffers },
++   { "const.push", case_const_push },
++   { "const.offset", case_const_offset },
++   { "tex.read_rgba8", case_tex_read_rgba8 },
++   { "tex.read_bgra8", case_tex_read_bgra8 },
++   { "tex.read_r16f", case_tex_read_r16f },
++   { "tex.write_rgba8", case_tex_write_rgba8 },
++   { "tex.sample_nearest", case_tex_sample_nearest },
++   { "tex.sample_linear", case_tex_sample_linear },
++   { "tex.sample_lod", case_tex_sample_lod },
++   { "tex.array_read", case_tex_array_read },
++   { "tex.array_sample", case_tex_array_sample },
++   { "tex.view_swizzle", case_tex_view_swizzle },
++   { "tex.view_levels", case_tex_view_levels },
++   { "tex.linear_writeback", case_tex_linear_writeback },
++   { "pass.tex_inline", case_pass_tex_inline },
++   { "pass.tex_explicit", case_pass_tex_explicit },
++   { "pass.mrt", case_pass_mrt },
++   { "pass.depth", case_pass_depth },
++   { "pass.clear_load", case_pass_clear_load },
++   { "pass.viewport_scissor", case_pass_viewport_scissor },
++   { "pass.blend", case_pass_blend },
++   { "pass.fbfetch", case_pass_fbfetch },
++   { "compute.tg_dynamic", case_compute_tg_dynamic },
++   { "compute.tg_static", case_compute_tg_static },
++   { "compute.dispatch_threads", case_compute_dispatch_threads },
++   { "compute.bytes", case_compute_bytes },
++   { "blit.buffer_texture", case_blit_buffer_texture },
++   { "blit.texture_buffer", case_blit_texture_buffer },
++   { "blit.fill_copy", case_blit_fill_copy },
++   { "blit.mips", case_blit_mips },
++   { "xpass.render_sample", case_xpass_render_sample },
++   { "xpass.order", case_xpass_order },
++};
++
++int
++main(int argc, char **argv)
++{
++   @autoreleasepool {
++      if (argc < 2) { printf("usage: bgmtl_matrix_probe bg_matrix.metallib [--list | PREFIX]\n"); return 2; }
++      if (argc >= 3 && !strcmp(argv[2], "--list")) {
++         for (size_t i = 0; i < sizeof(g_cases) / sizeof(g_cases[0]); i++) printf("%s\n", g_cases[i].name);
++         return 0;
++      }
++      printf("== BGMTLDevice feature matrix (iOS %s)\n", [[[NSProcessInfo processInfo] operatingSystemVersionString] UTF8String]);
++      g_dev = bgmtl_create_device();
++      g_queue = [g_dev newCommandQueue];
++      if (!g_dev || !g_queue) { printf("no device or queue\n"); return 3; }
++      NSData *d = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:argv[1]]];
++      dispatch_data_t dd = d ? dispatch_data_create(d.bytes, d.length, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT) : NULL;
++      NSError *err = nil;
++      g_lib = dd ? [g_dev newLibraryWithData:dd error:&err] : nil;
++      if (!g_lib) {
++         printf("cannot load %s: %s\n", argv[1], err ? [[err localizedDescription] UTF8String] : "?");
++         return 3;
++      }
++      const char *prefix = argc >= 3 ? argv[2] : "";
++      size_t plen = strlen(prefix);
++      int ran = 0, failed = 0;
++      for (size_t i = 0; i < sizeof(g_cases) / sizeof(g_cases[0]); i++) {
++         if (plen && strncmp(g_cases[i].name, prefix, plen)) continue;
++         int f0 = g_fail;
++         g_cur = g_cases[i].name;
++         printf("== %s\n", g_cur);
++         g_cases[i].fn();
++         ran++;
++         if (g_fail != f0) failed++;
++         printf("   %s (%d new failures)\n", g_fail == f0 ? "ok" : "FAIL", g_fail - f0);
++      }
++      if (!ran) { printf("no case matches '%s'\n", prefix); return 2; }
++      printf("== matrix: %d cases, %d with failures, %d checks passed, %d checks failed\n", ran, failed, g_pass, g_fail);
++      return g_fail ? 1 : 0;
++   }
++}
+diff --git a/turnip/build-metal.sh b/turnip/build-metal.sh
+index 69bcdca..db8fed4 100755
+--- a/turnip/build-metal.sh
++++ b/turnip/build-metal.sh
+@@ -20,7 +20,7 @@ xcrun strip -x "$OUT/libchlorophyll.dylib"
+ cp -f "$D/drm-ios/libdrm.2.arm64e.dylib" "$OUT/libdrm.2.dylib"
+ LIBS=("$OUT/libchlorophyll.dylib" "$OUT/libdrm.2.dylib")
+ $CC $OBJC -I"$HERE/air" -c "$HERE/src/bgmtl.m" -o "$OUT/bgmtl.o"
+-for m in bg_kernels bg_render; do
++for m in bg_kernels bg_render bg_matrix; do
+   xcrun -sdk iphoneos metal -mios-version-min=18.0 -c "$HERE/test/$m.metal" -o "$OUT/$m.air"
+   xcrun -sdk iphoneos metallib "$OUT/$m.air" -o "$OUT/$m.metallib"
+ done
+@@ -33,6 +33,7 @@ probe() {   # probe NAME [frameworks...]
+ }
+ probe bgmtl_probe
+ probe bgmtl_render_probe
++probe bgmtl_matrix_probe
+ probe bgmtl_layer_probe -framework QuartzCore
+ probe bgmtl_carenderer_probe -framework QuartzCore -framework CoreGraphics
+ probe bgmtl_xr2p_test -framework QuartzCore

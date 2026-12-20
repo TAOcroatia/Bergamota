@@ -630,7 +630,7 @@ index 4921712..f23a37d 100644
  }
  
 diff --git a/src/bgmtl.m b/src/bgmtl.m
-index bc83800..c243c15 100644
+index bc83800..19c089b 100644
 --- a/src/bgmtl.m
 +++ b/src/bgmtl.m
 @@ -185,6 +185,98 @@ bg_trace(void)
@@ -888,7 +888,7 @@ index bc83800..c243c15 100644
  static void
 -bg_texpool_expire(uint64_t now)
 +bg_texpool_release(struct bg_texpool_reap *r, unsigned n)
-+{
+ {
 +   if (!n) return;
 +   uint64_t t0 = bg_ns();
 +   for (unsigned i = 0; i < n; i++) bg_tex_release(r[i].dev, r[i].tex);
@@ -898,7 +898,7 @@ index bc83800..c243c15 100644
 +
 +static unsigned
 +bg_texpool_expire(uint64_t now, struct bg_texpool_reap *r)
- {
++{
 +   unsigned n = 0;
     for (unsigned k = 0; k < BG_TEXPOOL_SLOTS; k++)
 -      if (g_texpool[k].tex && now - g_texpool[k].t > 5000000000ull) bg_texpool_drop(k);
@@ -2191,7 +2191,7 @@ index bc83800..c243c15 100644
     if (!_open) [cb bgSkip:"render pass" why:why];
     return self;
  }
-@@ -2558,29 +3457,88 @@ bg_attachment(BGMTLCommandBuffer *cb, MTLRenderPassAttachmentDescriptor *a, stru
+@@ -2558,29 +3457,100 @@ bg_attachment(BGMTLCommandBuffer *cb, MTLRenderPassAttachmentDescriptor *a, stru
  - (void)setRenderPipelineState:(id)s
  {
     _pipeline = s;
@@ -2281,13 +2281,25 @@ index bc83800..c243c15 100644
 +   }
  }
  - (void)setVertexTexture:(id)t atIndex:(NSUInteger)i { bg_bind_texture(_cb, CHL_STAGE_VERTEX, i, t); }
++// CoreAnimation's combined texture+sampler binding (private Metal SPI): the app-switcher's YCbCr snapshot card is bound
++// through it (the selector was logged as unimplemented, leaving the card without its texture and sampler).
++- (void)setFragmentTexture:(id)t atTextureIndex:(NSUInteger)ti samplerState:(id)s atSamplerIndex:(NSUInteger)si
++{
++   [self setFragmentTexture:t atIndex:ti];
++   [self setFragmentSamplerState:s atIndex:si];
++}
++- (void)setVertexTexture:(id)t atTextureIndex:(NSUInteger)ti samplerState:(id)s atSamplerIndex:(NSUInteger)si
++{
++   [self setVertexTexture:t atIndex:ti];
++   [self setVertexSamplerState:s atIndex:si];
++}
  - (void)setFragmentTexture:(id)t atIndex:(NSUInteger)i
  {
 +   if (i < BG_MAX_TEX) _ftex[i] = t;
     if (bg_trace() && t)
        BG_LOG("setFragmentTexture %p index %lu: %lux%lu fmt %lu surface %u%s\n", t, (unsigned long)i, (unsigned long)[(id<MTLTexture>)t width],
               (unsigned long)[(id<MTLTexture>)t height], (unsigned long)[(id<MTLTexture>)t pixelFormat],
-@@ -2596,23 +3554,60 @@ bg_attachment(BGMTLCommandBuffer *cb, MTLRenderPassAttachmentDescriptor *a, stru
+@@ -2596,23 +3566,60 @@ bg_attachment(BGMTLCommandBuffer *cb, MTLRenderPassAttachmentDescriptor *a, stru
  - (void)setViewport:(MTLViewport)v
  {
     BG_TRACE("setViewport %g %g %g %g z %g..%g\n", v.originX, v.originY, v.width, v.height, v.znear, v.zfar);
@@ -2357,7 +2369,7 @@ index bc83800..c243c15 100644
  }
  - (void)useResource:(id)r usage:(NSUInteger)u { (void)r; (void)u; }
  - (void)useResource:(id)r usage:(NSUInteger)u stages:(NSUInteger)s { (void)r; (void)u; (void)s; }
-@@ -2624,8 +3619,95 @@ bg_attachment(BGMTLCommandBuffer *cb, MTLRenderPassAttachmentDescriptor *a, stru
+@@ -2624,8 +3631,95 @@ bg_attachment(BGMTLCommandBuffer *cb, MTLRenderPassAttachmentDescriptor *a, stru
  {
     if (!_open) return;
     if (!_pipeline) { BG_LOG("draw with no pipeline\n"); return; }
@@ -2453,7 +2465,7 @@ index bc83800..c243c15 100644
     if (ib) {
        [_cb bgUses:ib];
        rc = chl_draw_indexed(_cb->_ccb, (unsigned)prim, (unsigned)count, (unsigned)it, [(BGMTLBuffer *)ib chlBuffer], io, (unsigned)inst,
-@@ -2633,6 +3715,8 @@ bg_attachment(BGMTLCommandBuffer *cb, MTLRenderPassAttachmentDescriptor *a, stru
+@@ -2633,6 +3727,8 @@ bg_attachment(BGMTLCommandBuffer *cb, MTLRenderPassAttachmentDescriptor *a, stru
     } else {
        rc = chl_draw(_cb->_ccb, (unsigned)prim, (unsigned)start, (unsigned)count, (unsigned)inst, (unsigned)bi, why, sizeof(why));
     }
@@ -2462,7 +2474,7 @@ index bc83800..c243c15 100644
     if (rc != 0) [_cb bgSkip:_pipeline->_names why:why];
     else _cb->_draws++;
  }
-@@ -2652,9 +3736,12 @@ bg_attachment(BGMTLCommandBuffer *cb, MTLRenderPassAttachmentDescriptor *a, stru
+@@ -2652,9 +3748,12 @@ bg_attachment(BGMTLCommandBuffer *cb, MTLRenderPassAttachmentDescriptor *a, stru
  { [self bgDraw:p start:0 count:c instances:n indexBuffer:b indexType:t indexOffset:o baseVertex:bv baseInstance:bi]; }
  - (void)endEncoding
  {
